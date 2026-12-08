@@ -1,27 +1,27 @@
 # 测试用例规格书 (Test Plan) - looper
 
-> **给 Test Agent 的指令**：严格按照本文件中的目标路径、Build Tag、输入与断言生成表驱动单元测试与集成测试，不得遗漏边界用例，不得弱化断言。
+## 0. 测试约定（对齐 `AGENTS.md`）
+* **测试框架**：Go `testing` + `github.com/stretchr/testify/require`
+* **编码风格**：表驱动测试（Table-Driven Tests），核心用例含 `AC-xx` 编号
+* **隔离边界**：文件与 Git 操作统一在 `t.TempDir()` 中执行（Windows 下在 `t.Cleanup` 清理 `.git/objects` 只读权限）
 
-## 0. 全局环境与代码约定
-* **目标模块**：`looper`（CLI + MCP 双模式闭环执行引擎）
-* **测试框架**：Go `testing`（表驱动测试 Table-Driven Tests + `t.TempDir()` 隔离）
-* **隔离标签 (Build Tags)**：集成测试 `//go:build integration`、E2E `//go:build e2e`、冒烟 `//go:build smoke`
+## 1. 验收用例矩阵
 
-## 1. 单元测试 (Unit Tests)
-* **编码风格**：强制使用表驱动测试（Table-Driven Tests），用例名包含 `AC-xx` 编号
-* **Mock / 隔离边界**：文件与 Git 操作统一在 `t.TempDir()` 临时目录中执行，禁止污染宿主仓库
+| 用例 ID | 目标包 | 场景描述 | 预期断言 |
+| :--- | :--- | :--- | :--- |
+| `AC-01` | `pkg/config` | 默认初始化与 YAML 解析 | 幂等生成 3 文件，`MaxRounds == 5`，含受保护正则 |
+| `AC-02` | `pkg/sandbox` | 防作弊回滚（未暂存 / 暂存 `.loop/SPEC.md` / 新建暂存文件） | 全部还原或删除，工作区干净 |
+| `AC-03` | `pkg/gate` | 门禁全绿判定 | `Passed == true`、`Decision == PASS`、`evidence.json` 落盘 |
+| `AC-04` | `pkg/gate` | 同错 Hash 熔断 | 第 1 轮 `RETRY`，第 2 轮 `STOP_CIRCUIT_BREAKER` |
+| `AC-05` | `pkg/gate` | 最大轮次熔断 | 第 2 轮达到上限返回 `STOP_MAX_ROUNDS` |
+| `AC-06` | `pkg/gate` | 命令超时进程树中止 | 约 1s 内中止并返回含 `command timed out` 的非 `PASS` 结果 |
+| `AC-07` | `pkg/sandbox` | Worktree 创建与清理 | 创建 `../wt-<task>` 与 `loop/<task>`，清理后均不存在 |
+| `AC-08` | `pkg/mcp` | MCP Tools 与 Prompt 注册 | 包含 `loop_doctor`、`loop_verify`、`loop_start`、`loop_cleanup`、`loop_workflow` |
+| `AC-09`–`AC-10` | `pkg/config` | 多语言探测、自定义 `agent.md` 与最小配置隔离 | 正确探测 Python/Node，不泄漏 Go 默认值 |
+| `AC-11`–`AC-15` | `pkg/audit` | 提示词与命令对冲审查 | 默认 `AGENTS.md` 零误报，准确检出交互/测试/语言正则冲突 |
 
-| 用例 ID | 目标包 | 场景描述 | 前置条件 (Given) | 触发动作 (When) | 预期输出 / 断言 (Then) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `AC-01` | `internal/config` | 配置默认生成与解析 | 空临时目录 | 调用 `InitDefault()` 并 `Load()` | 生成合法 YAML，`CircuitBreaker.MaxRounds == 5` 且包含默认 `ProtectedRegex` |
-| `AC-02` | `internal/sandbox` | 防作弊强制回滚 | 临时 Git 仓库中 `foo_test.go` 被修改 | 调用 `GuardProtected()` | 返回 `["foo_test.go"]`，且 `git status` 显示该文件已恢复未修改 |
-| `AC-03` | `internal/gate` | 门禁全绿判定 | `test_cmd` 返回退出码 0 | 调用 `Verify()` | `Passed == true`，`Decision == "PASS"`，证据写入 `evidence.json` |
-| `AC-04` | `internal/gate` | 同错 Hash 熔断 | 第 1、2 轮 `test_cmd` 输出完全相同的错误 | 连续调用两次 `Verify()` | 第 1 轮返回 `RETRY`，第 2 轮返回 `STOP_CIRCUIT_BREAKER` |
-| `AC-05` | `internal/gate` | 最大轮次熔断 | `max_rounds=2`，每轮报错内容不同 | 连续调用 2 次 `Verify()` | 第 2 轮返回 `STOP_MAX_ROUNDS` |
-| `AC-06` | `internal/gate` | 命令超时控制 | `timeout_sec=1`，`test_cmd` 休眠 5 秒 | 调用 `Verify()` | 在约 1~2 秒内中止并返回非 `PASS` 结果，不无限挂起 |
-| `AC-07` | `internal/sandbox` | Worktree 创建与清理 | 临时 Git 仓库 | 依次调用 `Create()` 和 `Cleanup(force=true)` | 创建独立目录与 `loop/<task>` 分支；清理后目录与分支均不存在 |
-| `AC-08` | `internal/mcp` | MCP Server 工具注册 | 初始化 `mcp.NewServer()` | 检查已注册 Tools 与 Prompts | 包含 `loop_doctor`、`loop_verify`、`loop_start`、`loop_cleanup` 及 `loop_workflow` |
-
-## 2. 集成 / E2E / 冒烟测试
-* `make test-gate`：执行 `go vet ./...` 与全量表驱动单元测试
-* `make build`：编译 `looper` 二进制并执行 `./looper doctor` 自检
+## 2. 验证命令
+```bash
+go vet ./...
+go test -v -count=1 ./pkg/...
+```

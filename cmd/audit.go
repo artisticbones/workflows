@@ -1,11 +1,11 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 
-	"github.com/artisticbones/workflows/internal/audit"
 	"github.com/spf13/cobra"
+
+	"github.com/artisticbones/workflows/pkg/audit"
 )
 
 var (
@@ -27,12 +27,13 @@ var auditCmd = &cobra.Command{
 		}
 
 		if auditJSON {
-			b, _ := json.MarshalIndent(rep, "", "  ")
-			fmt.Println(string(b))
+			if err := printJSON(rep); err != nil {
+				return err
+			}
 		} else {
 			fmt.Printf("[looper audit] Scanned %d file(s): %v\n", len(rep.ScannedFiles), rep.ScannedFiles)
 			if len(rep.Findings) == 0 {
-				fmt.Println("[looper audit] ✅ No prompt or command conflicts detected.")
+				fmt.Println("[looper audit] No prompt or command conflicts detected.")
 			} else {
 				for _, f := range rep.Findings {
 					fmt.Printf("[%s] %s: %s\n  Sources: %v\n  Detail: %s\n  Fix: %s\n",

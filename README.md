@@ -2,41 +2,82 @@
 
 # looper
 
-**面向 AI Coding Agent 的确定性闭环执行底座（Execution Harness）**
+**面向多语言 AI Coding Agent 的确定性多阶段闭环执行底座（Execution Harness）**
 
-*Write Code. Pass Every Gate. Ship with Confidence.*
+*Write Code. Pass Every Stage. Ship with Confidence.*
 
 [![Go](https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&logo=go)](https://go.dev/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20Server-6E56CF?style=flat-square)](https://modelcontextprotocol.io/)
 [![Agents](https://img.shields.io/badge/BYOA-Claude%20%7C%20Codex%20%7C%20Gemini%20%7C%20Cursor-10B981?style=flat-square)](#supported-agents)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
-**一个无依赖 Go 单二进制工具 + 可一键移植的 5 层自动化测试架子。**  
-无论你在 IDE 对话框里写代码，还是在终端挂机跑批，`looper` 用确定性的编译、单测、防作弊回滚与熔断机制，把模糊的 Vibe Coding 变成**高一次通过率、高交付成功率**的工程闭环。
+**一个跨平台 Go 单二进制工具（CLI + stdio MCP 双模式）。**  
+在 coding 完成后自动驱动 **单元测试 → Mock 测试 → 冒烟测试 → 端到端测试（E2E）** 多阶段过关与自修复；一旦触发**循环打补丁**自动整阶段撤销，并在结束时生成**确定性、无建议方案的交付与人工决策报告（`REPORT.md`）**。
 
-[快速开始](#-快速开始) • [为什么需要 looper](#-为什么需要-looper) • [双模式运行](#-双模式运行cli--mcp) • [五层测试架子](#-五层自动化测试架子) • [一键移植](#-一键移植到其他-go-项目)
+[核心思想](#核心思想硬约束与软约束分层) • [多阶段流水线](#多阶段过关与循环打补丁撤销) • [交付报告](#确定性无建议交付报告looper-report) • [快速开始](#快速开始) • [双模式运行](#双模式运行cli--mcp) • [对冲审查](#提示词与命令对冲审查looper-audit)
 
 </div>
 
 ---
 
-## 为什么需要 `looper`？
-
-AI 编程容易失控的本质是**开环生成**：人给需求 → AI 写代码 → 偷偷删改测试凑通过 / 在同一报错上死循环 / 污染主工作区。
-
-在研发流水线上，`looper` 守在 `grill-me`（需求收敛）与 `OpenSpec`（规范管理）的下游，扮演**零妥协的确定性裁判**：
+## 核心思想：硬约束与软约束分层
 
 ```text
-[模糊想法] ──▶ grill-me (意图收敛) ──▶ OpenSpec (规范与任务) ──▶ looper (确定性闭环交付)
-                                                                       │
-                  ┌────────────────────────────────────────────────────┘
-                  ▼
-      Git Worktree 物理隔离 ──▶ 5 层硬门禁校验 ──▶ 防偷改测试回滚 ──▶ 同错 Hash 熔断 ──▶ 绿灯合并
+[前置准备 90-99%] grill-me (意图收敛) ──▶ OpenSpec (规范与任务) ──▶ looper (多阶段闭环交付)
+                                                                          │
+        ┌─────────────────────────────────┬───────────────────────────────┘
+        ▼                                 ▼
+  [代码层硬约束]                     [会话层软约束]
+  • 受保护文件回滚 (SPEC/测试)       • 不要向用户提问，自主决策
+  • 多阶段门禁 (unit→mock→smoke→e2e) • 沿用代码本身风格
+  • 循环打补丁检测 & 整阶段撤销      • 最小改动，不增无谓抽象
+  • 确定性无建议交付报告 (REPORT.md) • 只关心分配到的任务 (+ 用户 AGENTS.md)
 ```
 
-- **BYOA（Bring Your Own Agent）**：不绑定任何特定模型或客户端，原生支持 **Claude Code、Codex CLI、Gemini CLI、Cursor、Windsurf、Aider**。
-- **物理防作弊**：`looper verify` 每次校验前先检查 `git diff`，一旦发现受保护的 `*_test.go` 或 `.loop/SPEC.md` 被修改，立即 `git checkout` 强制回滚。
-- **双保险熔断与退化回滚**：连续两轮出现相同报错 Hash 立即熔断（`STOP_CIRCUIT_BREAKER`）；失败用例数不降反升自动 `git reset --hard HEAD` 回滚。
+---
+
+## 多阶段过关与循环打补丁撤销
+
+`.loop/config.yaml` 默认按目标项目语言（Go / Node / Python / Rust / Generic）生成有序 `stages`：
+
+```yaml
+gates:
+  timeout_sec: 120
+  lint_cmd: "go vet ./..."
+  stages:
+    - name: unit
+      cmd: "go test -v -count=1 ./..."
+      continue_on_fail: false
+    - name: mock
+      cmd: "go test -v -tags=mock -count=1 ./..."
+      continue_on_fail: true
+    - name: smoke
+      cmd: "go test -v -tags=smoke -count=1 ./..."
+      continue_on_fail: true
+    - name: e2e
+      cmd: "go test -v -tags=e2e -count=1 ./..."
+      continue_on_fail: false
+```
+
+- **阶段入口快照**：进入每个阶段前记录 `EntryCommit`，阶段通过自动 `Checkpoint` 并推进下一阶段。
+- **独立轮次配额**：每个阶段独立享有 `max_rounds`（默认 5 轮）自修复机会，持久化在 `.loop/state/<task>/evidence.json`。
+- **循环打补丁检测（命中任一条即整阶段撤销回 `EntryCommit`）**：
+  1. `PATCH_LOOP_OSCILLATION`：报错 Hash 在本阶段历史中重复出现（覆盖 `A → A` 与 `A → B → A` 震荡）；
+  2. `PATCH_LOOP_REGRESSION`：失败用例数不降反升（退化）；
+  3. `PATCH_LOOP_SAME_FILES`：连续两轮改动完全相同的这批文件但失败数未下降。
+- **高完成度推进**：若被撤销阶段配置了 `continue_on_fail: true`，则撤销该阶段补丁、记入人工决策清单并继续推进后续阶段；否则中止流水线并生成最终报告。
+
+---
+
+## 确定性无建议交付报告（`looper report`）
+
+流水线结束（全绿或阻断）时自动生成 `.loop/state/<task>/REPORT.md`（也可随时执行 `looper report --task <name> [--json]` 或调用 MCP `loop_report`）：
+
+- **零 LLM 参与**：全部数据来自 `.loop/config.yaml`、`evidence.json`、`.loop/SPEC.md` 与 Git 历史对象，结果 100% 确定可复现。
+- **呈现内容**：
+  - **总体完成情况**：完成度百分比（已通过阶段 / 总阶段）与各阶段状态表；
+  - **需要人工干预的决策项**：对应功能（提取自 `.loop/SPEC.md` + 失败用例名）、阻塞/撤销原因、**是否涉及历史原因**（基于 Git 校验涉及文件是否在任务基线前已存在及最近历史提交）、失败现场摘要。
+- **严禁输出建议方案**：报告模板从结构上不包含任何修复/决策建议，把关键决策权完整留给人工思考。
 
 ---
 
@@ -44,139 +85,93 @@ AI 编程容易失控的本质是**开环生成**：人给需求 → AI 写代�
 
 | 运行模式 | 适用工具 | 接入方式 | 典型场景 |
 | :--- | :--- | :--- | :--- |
-| **内循环模式（MCP Server）** | Cursor、Claude Code、Gemini CLI、Windsurf | 配置 `looper mcp` | 日常对话式开发，改完代码由 Agent 自动调用 `loop_verify` 闭环 |
-| **外循环模式（Headless CLI）** | `claude`、`codex`、`gemini`、`aider` | 运行 `looper run <task>` | 复杂功能 / 重构无人值守挂机，每轮清空上下文防污染 |
+| **内循环模式（MCP Server）** | Cursor、Claude Code、Gemini CLI、Windsurf | `looper mcp --dir <目标仓库>` | 日常对话式开发，通过 `loop_workflow` 注入会话指令，改完后调 `loop_verify` |
+| **外循环模式（Headless CLI）** | `claude`、`codex`、`gemini`、`aider` | `looper run <task> --dir <目标仓库>` | 复杂功能 / 重构无人值守挂机，每轮清空上下文防污染 |
+
+---
+
+## 快速开始
+
+```bash
+# 安装
+go install github.com/artisticbones/workflows@latest
+
+# 在目标项目中初始化（自动探测 go/node/python/rust，支持自定义 AGENTS.md）
+looper init --dir /path/to/your-project --lang auto --agents ./my-agent.md
+
+# 环境与配置自检（支持 --json）
+looper doctor --dir /path/to/your-project --json
+
+# 审查 AGENTS.md / SKILL.md / SPEC.md 与 config.yaml 是否存在规则对冲
+looper audit --dir /path/to/your-project
+
+# 按序推进当前阶段（或指定 --stage）
+looper verify --dir /path/to/your-project --task feat-order --json
+
+# 查看/导出交付报告
+looper report --dir /path/to/your-project --task feat-order
+```
 
 ---
 
 ## 双模式运行（CLI + MCP）
 
-同一份核心引擎（`internal/gate` + `internal/sandbox` + `internal/state`），同时提供两种入口：
-
 ### 模式 A：作为 MCP Server 接入日常对话（推荐）
-
-在你的客户端（如 Gemini CLI `~/.gemini/settings.json`、Claude Code 或 Cursor）中添加：
 
 ```json
 {
   "mcpServers": {
     "looper": {
       "command": "/path/to/looper",
-      "args": ["mcp"]
+      "args": ["mcp", "--dir", "/path/to/target-project"]
     }
   }
 }
 ```
 
-接入后自动获得 4 个确定性工具与 1 个工作流 Prompt：
-- `loop_doctor`：检查 Git 环境与 `.loop/config.yaml` 健康状态
-- `loop_start(task_name)`：拉起独立 `../wt-<task>` Worktree 沙箱
-- `loop_verify(task_name)`：执行防作弊检查 + Lint/Test 门禁 + 熔断判定，返回结构化 `VerifyResult` JSON
-- `loop_cleanup(task_name, merge, force)`：合并绿灯分支并清理沙箱
-- `loop_workflow`（Prompt）：防打断闭环指令模板
+暴露能力：
+- **Tools**：`loop_doctor`、`loop_start(task_name)`、`loop_verify(task_name, stage?)`、`loop_report(task_name)`、`loop_cleanup(task_name, merge, force)`
+- **Prompt**：`loop_workflow(agents_file?)`（注入精简会话指令并动态加载用户 `AGENTS.md`）
 
 ### 模式 B：终端外循环无人值守
 
 ```bash
-# 1. 初始化配置与 Spec 模板
-looper init
-looper doctor
-
-# 2. 启动外循环（自动拉起 Worktree 沙箱，每轮无状态喂精简报错）
-looper run feat-order --agent codex
-
-# 3. 门禁全绿后合并回主分支并清理沙箱
-looper cleanup feat-order --merge
+looper run feat-order --dir /path/to/target-project --agent codex
+looper report --dir /path/to/target-project --task feat-order
+looper cleanup feat-order --dir /path/to/target-project --merge
 ```
 
 ---
 
-## 快速开始
+## 提示词与命令对冲审查（`looper audit`）
 
-### 环境要求
-- **Go 1.25+**（或使用 Go Toolchain 自动切换）
-- **Git**（用于 Worktree 沙箱隔离与防篡改校验）
-- **Docker**（可选，仅运行集成自测 `make test-integration` 时需要）
-
-### 构建与自检
-
-```bash
-# 编译二进制
-go build -o looper .
-
-# 运行自身全部单元测试（含 AC-01 ~ AC-08 验收用例）
-make test-gate
-
-# 初始化并自检
-./looper init
-./looper doctor
-```
+在黑盒执行前，零 Token 静态扫描 `AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml`，提前拦截可能导致反复弥补的规则对冲：
+- `CONFLICT_INTERACTION`（HIGH）：零打断规则 vs 询问用户确认
+- `CONFLICT_TEST_MUTATION`（HIGH）：严禁修改测试 vs 更新测试断言
+- `CONFLICT_CMD_INTERACTIVE`（HIGH）：零打断策略 vs Agent CLI 缺少免审批参数（拦截 `plan`/`default` 等交互模式）
+- `CONFLICT_GIT_AUTOCOMMIT` / `CONFLICT_DEPENDENCY_SCOPE` / `CONFLICT_PROTECTED_MISMATCH`（MEDIUM）
 
 ---
 
-## 五层自动化测试架子
-
-本仓库配套了一套开箱即用的 **5 层测试漏斗**，写完代码后按漏斗从上往下跑，把问题拦截在成本最低的阶段：
-
-| 层级 | 命令 | 隔离标签 | 依赖环境 | 核心目标 |
-| :--- | :--- | :--- | :--- | :--- |
-| **L1 单元测试** | `make test-unit` | 无 | 全 Mock（Interface 隔离） | 秒级验证核心逻辑、边界条件与错误码 |
-| **L2 集成自测** | `make test-integration` | `integration` | `test/docker-compose.test.yml` | 验证真实 Postgres / Redis 交互与事务 |
-| **L3 端到端测试** | `make test-e2e` | `e2e` | 运行中的服务 (`BASE_URL`) | 验证完整业务链路（登录 → 下单 → 查询） |
-| **L4 冒烟测试** | `make test-smoke` | `smoke` | 已构建产物 (`BASE_URL`) | 校验 `/healthz` 状态码、响应体与 SLA 耗时 (`<500ms`) |
-| **L5 AB 对比测试** | `make test-ab` | 无 | `-envA` 与 `-envB` | 双环境同参回放，自动忽略 `$.trace_id` 等动态字段 |
-
----
-
-## 一键移植到其他 Go 项目
-
-本测试架子采用**非侵入式设计**，可一键复制到任意现有 Go 仓库（幂等执行，绝不覆盖你已有的业务测试与 Spec）：
-
-```powershell
-# Windows PowerShell
-.\scripts\install.ps1 D:\Projects\my-go-service
-```
-
-```bash
-# Linux / macOS / Git Bash
-./scripts/install.sh /path/to/my-go-service
-```
-
-移植脚本会自动帮你落盘 `AGENTS.md`、`Makefile`、`test/` 五层骨架并配置 `.gitignore`；如需自定义包路径或冒烟阈值，直接在目标仓库 `Makefile` 中覆盖变量即可：
-
-```makefile
-UNIT_PKG := ./pkg/... ./internal/...
-BASE_URL := http://localhost:9000
-SMOKE_HEALTH_PATH := /api/health
-SMOKE_SLA_MS := 300
-```
-
----
-
-## 运行态数据与目录结构
-
-`looper` 不会向系统全局目录写入任何数据，所有运行态中间产物均收敛在项目本地并已默认 `.gitignore`：
-
-- **验证证据**：`<工作区>/.loop/state/<task>/evidence.json`（记录每轮 `failure_count`、`error_hash`、`violated_files`）
-- **外循环 Prompt**：`../wt-<task>/.loop/state/<task>/prompt_<round>.md`（随 `looper cleanup` 一并销毁）
-- **隔离沙箱**：同级目录 `../wt-<task>` 与临时分支 `loop/<task>`
+## 目录结构
 
 ```text
 .
-├── main.go / cmd/              # Cobra CLI 入口 (init/doctor/start/verify/run/cleanup/mcp)
-├── internal/
-│   ├── config/                 # .loop/config.yaml 解析与默认生成
-│   ├── state/                  # evidence.json 证据持久化
-│   ├── sandbox/                # Git Worktree 沙箱与防作弊回滚
-│   ├── gate/                   # 门禁执行、超时进程树清理、Hash 熔断
-│   ├── adapter/                # 外部无头 Agent CLI 适配
-│   ├── mcp/                    # stdio MCP Server
-│   └── sample/                 # 表驱动单测示例
-├── test/                       # 5 层测试架子 (compose / integration / e2e / smoke / diff)
-├── scripts/                    # 跨平台一键移植脚本 (install.ps1 / install.sh)
-├── docs/                       # SPEC.md 与 TEST_PLAN.md
-├── AGENTS.md                   # 仓库级防打断与防作弊规范
-└── Makefile                    # 五层测试与门禁入口
+├── main.go
+├── cmd/                # 纯 Cobra 参数解析薄壳 (init/doctor/start/verify/run/report/cleanup/mcp/audit)
+├── pkg/
+│   ├── config/         # .loop/config.yaml、多语言 stages 预设与共享 SessionGuidelines
+│   ├── state/          # .loop/state/<task>/{evidence.json, prompt_<n>.md, REPORT.md}
+│   ├── sandbox/        # Git Worktree 沙箱、防篡改回滚、变更文件与历史提交查询
+│   ├── gate/           # 多阶段状态机、循环打补丁检测、Doctor 自检与超时进程树清理
+│   ├── report/         # 确定性无建议交付报告生成器 (REPORT.md + JSON)
+│   ├── adapter/        # 外部无头 Agent CLI 适配器
+│   ├── loop/           # 外循环无人值守编排引擎 (go-kit/log 结构化日志)
+│   ├── audit/          # 提示词与命令对冲审查引擎
+│   └── mcp/            # stdio MCP Server
+├── docs/               # SPEC.md 与 TEST_PLAN.md
+├── AGENTS.md           # 本仓库开发与测试规范
+└── Makefile            # vet / test / test-integration / test-fuzz
 ```
 
 ---

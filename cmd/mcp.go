@@ -1,8 +1,9 @@
 package cmd
 
 import (
-	"github.com/artisticbones/workflows/internal/mcp"
 	"github.com/spf13/cobra"
+
+	"github.com/artisticbones/workflows/pkg/mcp"
 )
 
 var mcpCmd = &cobra.Command{

@@ -3,8 +3,9 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/artisticbones/workflows/internal/config"
 	"github.com/spf13/cobra"
+
+	"github.com/artisticbones/workflows/pkg/config"
 )
 
 var (

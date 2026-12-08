@@ -1,0 +1,153 @@
+package loop
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
+
+	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/sandbox"
+	"github.com/artisticbones/workflows/pkg/state"
+)
+
+func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.Walk(parent, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			if info.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			} else {
+				_ = os.Chmod(path, 0o644)
+			}
+			return nil
+		})
+	})
+
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test User")
+
+	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = nil
+	if runtime.GOOS == "windows" {
+		cfg.Gates.TestCmd = "exit /b 0"
+	} else {
+		cfg.Gates.TestCmd = "true"
+	}
+	raw, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
+
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	err = Run(context.Background(), Options{
+		RootDir:  repo,
+		TaskName: "green-task",
+	})
+	require.NoError(t, err)
+
+	sb := sandbox.NewGitManager(repo)
+	require.NoError(t, sb.Cleanup(context.Background(), "green-task", false, true))
+}
+
+func TestRun_MarksRolledBackOnRegression(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.Walk(parent, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			if info.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			} else {
+				_ = os.Chmod(path, 0o644)
+			}
+			return nil
+		})
+	})
+
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test User")
+
+	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+
+	// Script increases failure count on round 2 when marker.txt exists, triggering regression rollback.
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = nil
+	cfg.CircuitBreaker.MaxRounds = 3
+	cfg.CircuitBreaker.StopOnSameError = false
+	cfg.CircuitBreaker.RollbackOnRegression = true
+	if runtime.GOOS == "windows" {
+		cfg.Gates.TestCmd = "if exist marker.txt (echo FAILED & echo FAILED & exit /b 1) else (echo FAILED & exit /b 1)"
+		cfg.Agents.Commands["claude"] = []string{"cmd", "/C", "echo regressed > marker.txt"}
+	} else {
+		cfg.Gates.TestCmd = "if [ -f marker.txt ]; then echo FAILED; echo FAILED; exit 1; else echo FAILED; exit 1; fi"
+		cfg.Agents.Commands["claude"] = []string{"sh", "-c", "echo regressed > marker.txt"}
+	}
+	raw, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
+
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	err = Run(context.Background(), Options{
+		RootDir:   repo,
+		TaskName:  "regress-task",
+		AgentName: "claude",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "STOP_CIRCUIT_BREAKER")
+
+	sb := sandbox.NewGitManager(repo)
+	wtPath := sb.WorktreePath("regress-task")
+	ev, err := state.Load(wtPath, "regress-task")
+	require.NoError(t, err)
+	require.Len(t, ev.History, 2)
+	require.Equal(t, 1, ev.History[0].FailureCount)
+	require.Equal(t, 2, ev.History[1].FailureCount)
+	require.True(t, ev.History[1].RolledBack)
+	require.FileExists(t, state.ReportPath(wtPath, "regress-task"))
+	require.NoError(t, sb.Cleanup(context.Background(), "regress-task", false, true))
+}

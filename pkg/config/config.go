@@ -1,0 +1,421 @@
+// Package config manages .loop/config.yaml, language presets, and agent guidelines.
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	// LoopDirName is the directory storing looper configuration, specs, and runtime state.
+	LoopDirName = ".loop"
+	// ConfigFileName is the configuration filename inside LoopDirName.
+	ConfigFileName = "config.yaml"
+	// SessionGuidelines is the shared soft behavioral instruction injected into agent sessions.
+	SessionGuidelines = `- 不要向用户提问，遇到歧义直接按现有代码上下文自主决策。
+- 每个任务的实施都要沿用代码本身风格。
+- 改动范围采用最小改动原则，非必要不增加无谓的抽象实体。
+- 只关心本身分配到的任务，不触碰无关模块。`
+)
+
+// Config represents .loop/config.yaml.
+type Config struct {
+	Version        string               `yaml:"version"`
+	Language       string               `yaml:"language,omitempty"`
+	Gates          GatesConfig          `yaml:"gates"`
+	CircuitBreaker CircuitBreakerConfig `yaml:"circuit_breaker"`
+	Agents         AgentsConfig         `yaml:"agents"`
+}
+
+// StageConfig defines one ordered verification stage in the pipeline (e.g. unit, mock, smoke, e2e).
+type StageConfig struct {
+	Name           string `yaml:"name"`
+	Cmd            string `yaml:"cmd"`
+	ContinueOnFail bool   `yaml:"continue_on_fail,omitempty"`
+}
+
+// GatesConfig configures deterministic verification stages and protected file patterns.
+type GatesConfig struct {
+	TimeoutSec     int           `yaml:"timeout_sec"`
+	LintCmd        string        `yaml:"lint_cmd"`
+	TestCmd        string        `yaml:"test_cmd,omitempty"`
+	Stages         []StageConfig `yaml:"stages,omitempty"`
+	ProtectedRegex []string      `yaml:"protected_regex"`
+}
+
+// EffectiveStages returns configured stages, falling back to a single "unit" stage from TestCmd.
+func (g GatesConfig) EffectiveStages() []StageConfig {
+	if len(g.Stages) > 0 {
+		return g.Stages
+	}
+	if strings.TrimSpace(g.TestCmd) != "" {
+		return []StageConfig{{Name: "unit", Cmd: g.TestCmd}}
+	}
+	return nil
+}
+
+// Timeout returns the configured gate timeout duration, defaulting to 120s.
+func (g GatesConfig) Timeout() time.Duration {
+	if g.TimeoutSec <= 0 {
+		return 120 * time.Second
+	}
+	return time.Duration(g.TimeoutSec) * time.Second
+}
+
+// CircuitBreakerConfig configures loop termination and regression rollback thresholds.
+type CircuitBreakerConfig struct {
+	MaxRounds            int  `yaml:"max_rounds"`
+	StopOnSameError      bool `yaml:"stop_on_same_error"`
+	RollbackOnRegression bool `yaml:"rollback_on_regression"`
+}
+
+// AgentsConfig configures headless CLI adapters for outer-loop execution.
+type AgentsConfig struct {
+	Default  string              `yaml:"default"`
+	Commands map[string][]string `yaml:"commands"`
+}
+
+// InitOptions configures how looper init generates .loop/ files.
+type InitOptions struct {
+	Lang       string
+	AgentsFile string
+	Force      bool
+}
+
+// LanguageSpec defines a language-specific gate and protection preset.
+type LanguageSpec struct {
+	Name               string
+	LintCmd            string
+	TestCmd            string
+	Stages             []StageConfig
+	ProtectedRegex     []string
+	TestCmdKeywords    []string
+	TestFileExtensions []string
+}
+
+// CoversProtectedRegex reports whether patterns contain any test file marker for this language.
+func (s LanguageSpec) CoversProtectedRegex(patterns []string) bool {
+	joined := strings.Join(patterns, " ")
+	for _, ext := range s.TestFileExtensions {
+		if strings.Contains(joined, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+var languageSpecs = []LanguageSpec{
+	{
+		Name:    "go",
+		LintCmd: "go vet ./...",
+		TestCmd: "go test -v ./...",
+		Stages: []StageConfig{
+			{Name: "unit", Cmd: "go test -v -count=1 ./...", ContinueOnFail: false},
+			{Name: "mock", Cmd: "go test -v -tags=mock -count=1 ./...", ContinueOnFail: true},
+			{Name: "smoke", Cmd: "go test -v -tags=smoke -count=1 ./...", ContinueOnFail: true},
+			{Name: "e2e", Cmd: "go test -v -tags=e2e -count=1 ./...", ContinueOnFail: false},
+		},
+		ProtectedRegex:     []string{`^\.loop/SPEC\.md$`, `_test\.go$`},
+		TestCmdKeywords:    []string{"go test"},
+		TestFileExtensions: []string{".go"},
+	},
+	{
+		Name:    "node",
+		LintCmd: "npm run lint --if-present",
+		TestCmd: "npm test",
+		Stages: []StageConfig{
+			{Name: "unit", Cmd: "npm test", ContinueOnFail: false},
+			{Name: "mock", Cmd: "npm run test:mock --if-present", ContinueOnFail: true},
+			{Name: "smoke", Cmd: "npm run test:smoke --if-present", ContinueOnFail: true},
+			{Name: "e2e", Cmd: "npm run test:e2e --if-present", ContinueOnFail: false},
+		},
+		ProtectedRegex:     []string{`^\.loop/SPEC\.md$`, `\.(test|spec)\.(ts|tsx|js|jsx)$`},
+		TestCmdKeywords:    []string{"npm test", "vitest", "jest"},
+		TestFileExtensions: []string{".ts", ".js", "(ts|", "(js|"},
+	},
+	{
+		Name:    "python",
+		LintCmd: "ruff check .",
+		TestCmd: "pytest",
+		Stages: []StageConfig{
+			{Name: "unit", Cmd: "pytest -m \"not smoke and not e2e\"", ContinueOnFail: false},
+			{Name: "mock", Cmd: "pytest -m mock", ContinueOnFail: true},
+			{Name: "smoke", Cmd: "pytest -m smoke", ContinueOnFail: true},
+			{Name: "e2e", Cmd: "pytest -m e2e", ContinueOnFail: false},
+		},
+		ProtectedRegex:     []string{`^\.loop/SPEC\.md$`, `(^|/)test_.*\.py$`, `_test\.py$`},
+		TestCmdKeywords:    []string{"pytest"},
+		TestFileExtensions: []string{".py"},
+	},
+	{
+		Name:    "rust",
+		LintCmd: "cargo clippy -- -D warnings",
+		TestCmd: "cargo test",
+		Stages: []StageConfig{
+			{Name: "unit", Cmd: "cargo test --lib", ContinueOnFail: false},
+			{Name: "mock", Cmd: "cargo test --test \"*mock*\"", ContinueOnFail: true},
+			{Name: "smoke", Cmd: "cargo test --test \"*smoke*\"", ContinueOnFail: true},
+			{Name: "e2e", Cmd: "cargo test --test \"*e2e*\"", ContinueOnFail: false},
+		},
+		ProtectedRegex:     []string{`^\.loop/SPEC\.md$`, `(^|/)tests/.*\.rs$`},
+		TestCmdKeywords:    []string{"cargo test"},
+		TestFileExtensions: []string{".rs"},
+	},
+}
+
+var languageAliases = map[string]string{
+	"ts": "node",
+	"js": "node",
+	"py": "python",
+	"rs": "rust",
+}
+
+// DefaultConfig returns the baseline Go configuration preset.
+func DefaultConfig() *Config {
+	return ConfigForLanguage("go")
+}
+
+// ConfigForLanguage returns a language-tailored configuration preset.
+func ConfigForLanguage(lang string) *Config {
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	if alias, ok := languageAliases[lang]; ok {
+		lang = alias
+	}
+	if lang == "" {
+		lang = "go"
+	}
+
+	cfg := baseConfig()
+	cfg.Language = lang
+
+	for _, spec := range languageSpecs {
+		if spec.Name == lang {
+			cfg.Gates.LintCmd = spec.LintCmd
+			cfg.Gates.TestCmd = spec.TestCmd
+			cfg.Gates.Stages = append([]StageConfig(nil), spec.Stages...)
+			cfg.Gates.ProtectedRegex = append([]string(nil), spec.ProtectedRegex...)
+			return cfg
+		}
+	}
+
+	cfg.Language = "generic"
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.TestCmd = "make test"
+	cfg.Gates.ProtectedRegex = []string{`^\.loop/SPEC\.md$`}
+	return cfg
+}
+
+// MatchLanguageByTestCmd finds the LanguageSpec matching testCmd keywords.
+func MatchLanguageByTestCmd(testCmd string) (LanguageSpec, bool) {
+	lower := strings.ToLower(testCmd)
+	for _, spec := range languageSpecs {
+		for _, kw := range spec.TestCmdKeywords {
+			if strings.Contains(lower, kw) {
+				return spec, true
+			}
+		}
+	}
+	return LanguageSpec{}, false
+}
+
+// DetectLanguage infers the project language from marker files in rootDir.
+func DetectLanguage(rootDir string) string {
+	checks := []struct {
+		file string
+		lang string
+	}{
+		{"go.mod", "go"},
+		{"package.json", "node"},
+		{"pyproject.toml", "python"},
+		{"requirements.txt", "python"},
+		{"Cargo.toml", "rust"},
+	}
+	for _, c := range checks {
+		if _, err := os.Stat(filepath.Join(rootDir, c.file)); err == nil {
+			return c.lang
+		}
+	}
+	return "generic"
+}
+
+// ConfigPath returns the path to .loop/config.yaml under rootDir.
+func ConfigPath(rootDir string) string {
+	return filepath.Join(rootDir, LoopDirName, ConfigFileName)
+}
+
+// ResolveAgentsFiles returns existing AGENTS.md / agent.md paths relevant to rootDir.
+func ResolveAgentsFiles(rootDir string) []string {
+	candidates := []string{
+		filepath.Join(rootDir, LoopDirName, "AGENTS.md"),
+		filepath.Join(rootDir, "AGENTS.md"),
+		filepath.Join(rootDir, "agent.md"),
+	}
+	var found []string
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			found = append(found, p)
+		}
+	}
+	return found
+}
+
+// BuildSessionInstructions assembles the shared session guidelines plus optional user AGENTS.md.
+func BuildSessionInstructions(rootDir, agentsFile string) (string, error) {
+	var sb strings.Builder
+	sb.WriteString("## 会话执行指令\n")
+	sb.WriteString(SessionGuidelines)
+
+	candidate := strings.TrimSpace(agentsFile)
+	if candidate == "" {
+		if files := ResolveAgentsFiles(rootDir); len(files) > 0 {
+			candidate = files[0]
+		}
+	}
+	if candidate != "" {
+		raw, err := os.ReadFile(candidate)
+		if err != nil {
+			return "", fmt.Errorf("read agents file %s: %w", candidate, err)
+		}
+		if len(raw) > 0 {
+			sb.WriteString("\n\n## Project Guidelines\n")
+			sb.Write(raw)
+		}
+	}
+	return sb.String(), nil
+}
+
+// InitDefault creates .loop/config.yaml, .loop/SPEC.md, and .loop/AGENTS.md if missing.
+func InitDefault(rootDir string) ([]string, error) {
+	return InitWithOptions(rootDir, InitOptions{})
+}
+
+// InitWithOptions initializes .loop/ using a language preset and optional custom AGENTS.md.
+func InitWithOptions(rootDir string, opts InitOptions) ([]string, error) {
+	loopDir := filepath.Join(rootDir, LoopDirName)
+	if err := os.MkdirAll(loopDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create %s: %w", loopDir, err)
+	}
+
+	lang := strings.TrimSpace(opts.Lang)
+	if lang == "" || strings.EqualFold(lang, "auto") {
+		lang = DetectLanguage(rootDir)
+	}
+
+	var created []string
+	data, err := yaml.Marshal(ConfigForLanguage(lang))
+	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	written, err := writeFileIfNeeded(ConfigPath(rootDir), data, opts.Force)
+	if err != nil {
+		return nil, err
+	}
+	if written {
+		created = append(created, filepath.Join(LoopDirName, ConfigFileName))
+	}
+
+	written, err = writeFileIfNeeded(filepath.Join(loopDir, "SPEC.md"), []byte(defaultSpecTemplate), false)
+	if err != nil {
+		return nil, err
+	}
+	if written {
+		created = append(created, filepath.Join(LoopDirName, "SPEC.md"))
+	}
+
+	agentsContent := []byte("# Project Agent Guidelines\n\n" + SessionGuidelines + "\n")
+	if opts.AgentsFile != "" {
+		raw, err := os.ReadFile(opts.AgentsFile)
+		if err != nil {
+			return nil, fmt.Errorf("read custom agents file %s: %w", opts.AgentsFile, err)
+		}
+		agentsContent = raw
+	}
+	written, err = writeFileIfNeeded(filepath.Join(loopDir, "AGENTS.md"), agentsContent, opts.AgentsFile != "" && opts.Force)
+	if err != nil {
+		return nil, err
+	}
+	if written {
+		created = append(created, filepath.Join(LoopDirName, "AGENTS.md"))
+	}
+
+	return created, nil
+}
+
+// Load reads and parses .loop/config.yaml from rootDir without leaking Go-specific defaults.
+func Load(rootDir string) (*Config, error) {
+	cfgPath := ConfigPath(rootDir)
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", cfgPath, err)
+	}
+	cfg := baseConfig()
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", cfgPath, err)
+	}
+	if cfg.Gates.TimeoutSec <= 0 {
+		cfg.Gates.TimeoutSec = 120
+	}
+	if cfg.CircuitBreaker.MaxRounds <= 0 {
+		cfg.CircuitBreaker.MaxRounds = 5
+	}
+	return cfg, nil
+}
+
+func baseConfig() *Config {
+	return &Config{
+		Version: "1",
+		Gates: GatesConfig{
+			TimeoutSec: 120,
+		},
+		CircuitBreaker: CircuitBreakerConfig{
+			MaxRounds:            5,
+			StopOnSameError:      true,
+			RollbackOnRegression: true,
+		},
+		Agents: defaultAgentsConfig(),
+	}
+}
+
+func defaultAgentsConfig() AgentsConfig {
+	return AgentsConfig{
+		Default: "claude",
+		Commands: map[string][]string{
+			"claude": {"claude", "-p", "{{PROMPT}}", "--permission-mode", "acceptEdits"},
+			"gemini": {"gemini", "-p", "{{PROMPT}}", "-y"},
+			"codex":  {"codex", "exec", "{{PROMPT}}", "--full-auto"},
+			"aider":  {"aider", "--yes-always", "--no-auto-commits", "--message-file", "{{PROMPT_FILE}}"},
+		},
+	}
+}
+
+func writeFileIfNeeded(path string, content []byte, overwrite bool) (bool, error) {
+	if _, err := os.Stat(path); err == nil && !overwrite {
+		return false, nil
+	} else if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		return false, fmt.Errorf("write %s: %w", path, err)
+	}
+	return true, nil
+}
+
+const defaultSpecTemplate = `# SPEC: [Feature Name]
+
+## 1. Context & Goal
+- Problem:
+- Goal:
+
+## 2. Requirements (EARS)
+- REQ-01: WHEN ..., THE SYSTEM SHALL ...
+
+## 3. Acceptance Criteria (BDD)
+| ID | Scenario | Given | When | Then |
+| :--- | :--- | :--- | :--- | :--- |
+| AC-01 | Happy path | | | |
+`

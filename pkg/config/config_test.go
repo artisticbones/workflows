@@ -1,0 +1,110 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestConfig_InitDefaultAndLoad(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+	}{
+		{name: "AC-01 init default and load valid yaml"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+
+			created, err := InitDefault(dir)
+			require.NoError(t, err)
+			require.Len(t, created, 3)
+
+			createdAgain, err := InitDefault(dir)
+			require.NoError(t, err)
+			require.Empty(t, createdAgain)
+
+			cfg, err := Load(dir)
+			require.NoError(t, err)
+			require.Equal(t, 5, cfg.CircuitBreaker.MaxRounds)
+			require.NotEmpty(t, cfg.Gates.ProtectedRegex)
+			require.Equal(t, filepath.Join(dir, ".loop", "config.yaml"), ConfigPath(dir))
+		})
+	}
+}
+
+func TestConfig_MultiLanguageAndCustomAgents(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		markerFile   string
+		wantLang     string
+		wantTestCmd  string
+		customAgents string
+	}{
+		{
+			name:         "AC-09 auto-detects python and copies custom agent.md",
+			markerFile:   "pyproject.toml",
+			wantLang:     "python",
+			wantTestCmd:  "pytest",
+			customAgents: "# Custom Python Agent Rules\nUse pytest.\n",
+		},
+		{
+			name:        "AC-10 auto-detects node",
+			markerFile:  "package.json",
+			wantLang:    "node",
+			wantTestCmd: "npm test",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, tt.markerFile), []byte("{}"), 0o644))
+
+			var customPath string
+			if tt.customAgents != "" {
+				customPath = filepath.Join(dir, "my-agent.md")
+				require.NoError(t, os.WriteFile(customPath, []byte(tt.customAgents), 0o644))
+			}
+
+			_, err := InitWithOptions(dir, InitOptions{Lang: "auto", AgentsFile: customPath})
+			require.NoError(t, err)
+
+			cfg, err := Load(dir)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantLang, cfg.Language)
+			require.Equal(t, tt.wantTestCmd, cfg.Gates.TestCmd)
+
+			if tt.customAgents != "" {
+				got, err := os.ReadFile(filepath.Join(dir, ".loop", "AGENTS.md"))
+				require.NoError(t, err)
+				require.Contains(t, string(got), "Custom Python Agent Rules")
+			}
+		})
+	}
+}
+
+func TestConfig_LoadMinimalNonGoDoesNotLeakGoDefaults(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	loopDir := filepath.Join(dir, ".loop")
+	require.NoError(t, os.MkdirAll(loopDir, 0o755))
+
+	minimal := "version: \"1\"\nlanguage: python\ngates:\n  test_cmd: pytest\n"
+	require.NoError(t, os.WriteFile(filepath.Join(loopDir, "config.yaml"), []byte(minimal), 0o644))
+
+	cfg, err := Load(dir)
+	require.NoError(t, err)
+	require.Empty(t, cfg.Gates.LintCmd)
+	require.NotContains(t, cfg.Gates.ProtectedRegex, `_test\.go$`)
+}
