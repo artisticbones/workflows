@@ -3,8 +3,9 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/artisticbones/workflows/internal/sandbox"
 	"github.com/spf13/cobra"
+
+	"github.com/artisticbones/workflows/pkg/sandbox"
 )
 
 var startCmd = &cobra.Command{
