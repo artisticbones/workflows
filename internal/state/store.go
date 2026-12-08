@@ -67,3 +67,16 @@ func Save(rootDir, taskName string, ev *Evidence) error {
 	}
 	return nil
 }
+
+// MarkLastRolledBack flags the latest recorded round as rolled back in evidence.json.
+func MarkLastRolledBack(rootDir, taskName string) error {
+	ev, err := Load(rootDir, taskName)
+	if err != nil {
+		return err
+	}
+	if len(ev.History) == 0 {
+		return nil
+	}
+	ev.History[len(ev.History)-1].RolledBack = true
+	return Save(rootDir, taskName, ev)
+}

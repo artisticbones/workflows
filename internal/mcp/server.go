@@ -4,7 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
+	"os"
+	"strings"
 
 	"github.com/artisticbones/workflows/internal/config"
 	"github.com/artisticbones/workflows/internal/gate"
@@ -37,26 +38,8 @@ func NewServer(rootDir string) *ServerInfo {
 		mcplib.WithDescription("Check git, repository status, and .loop/config.yaml health."),
 	)
 	s.AddTool(doctorTool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-		report := map[string]any{
-			"root_dir": rootDir,
-		}
-		if out, err := exec.CommandContext(ctx, "git", "--version").CombinedOutput(); err != nil {
-			report["git_ok"] = false
-			report["git_error"] = err.Error()
-		} else {
-			report["git_ok"] = true
-			report["git_version"] = string(out)
-		}
-		cfg, err := config.Load(rootDir)
-		if err != nil {
-			report["config_ok"] = false
-			report["config_error"] = err.Error()
-		} else {
-			report["config_ok"] = true
-			report["test_cmd"] = cfg.Gates.TestCmd
-			report["max_rounds"] = cfg.CircuitBreaker.MaxRounds
-		}
-		b, _ := json.MarshalIndent(report, "", "  ")
+		rep := gate.RunDoctor(ctx, rootDir)
+		b, _ := json.MarshalIndent(rep, "", "  ")
 		return mcplib.NewToolResultText(string(b)), nil
 	})
 	info.Tools = append(info.Tools, "loop_doctor")
@@ -69,13 +52,7 @@ func NewServer(rootDir string) *ServerInfo {
 	)
 	s.AddTool(verifyTool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		taskName := req.GetString("task_name", "default")
-		cfg, err := config.Load(rootDir)
-		if err != nil {
-			return mcplib.NewToolResultError(fmt.Sprintf("load config: %v", err)), nil
-		}
-		sb := sandbox.NewGitManager(rootDir)
-		runner := gate.NewGateRunner(rootDir, cfg, sb)
-		res, err := runner.Verify(ctx, taskName)
+		res, err := gate.VerifyTask(ctx, rootDir, taskName)
 		if err != nil {
 			return mcplib.NewToolResultError(fmt.Sprintf("verify failed: %v", err)), nil
 		}
@@ -130,15 +107,17 @@ func NewServer(rootDir string) *ServerInfo {
 	// Prompt: loop_workflow
 	wfPrompt := mcplib.NewPrompt(
 		"loop_workflow",
-		mcplib.WithPromptDescription("Zero-interruption closed-loop engineering instructions for coding agents."),
+		mcplib.WithPromptDescription("Session instructions injecting zero-interruption rules and user AGENTS.md."),
+		mcplib.WithArgument("agents_file", mcplib.ArgumentDescription("Optional path to user-provided AGENTS.md or agent.md")),
 	)
 	s.AddPrompt(wfPrompt, func(ctx context.Context, req mcplib.GetPromptRequest) (*mcplib.GetPromptResult, error) {
+		promptText := buildWorkflowPrompt(rootDir, req.Params.Arguments["agents_file"])
 		return mcplib.NewGetPromptResult(
-			"looper closed-loop workflow",
+			"looper session workflow",
 			[]mcplib.PromptMessage{
 				mcplib.NewPromptMessage(
 					mcplib.RoleUser,
-					mcplib.NewTextContent(workflowPromptText),
+					mcplib.NewTextContent(promptText),
 				),
 			},
 		), nil
@@ -154,9 +133,28 @@ func ServeStdio(rootDir string) error {
 	return server.ServeStdio(info.Server)
 }
 
-const workflowPromptText = `You are operating under looper's deterministic closed-loop workflow:
-1. Do not ask confirmation questions; follow repository conventions and .loop/SPEC.md.
-2. Never modify protected test files (*_test.go) or .loop/SPEC.md during implementation/fix rounds.
-3. After every implementation edit, you MUST call the MCP tool loop_verify(task_name).
-4. If decision == "RETRY", fix the errors reported in error_tail and call loop_verify again.
-5. Only stop and report when decision == "PASS" or decision starts with "STOP_".`
+func buildWorkflowPrompt(rootDir, agentsFile string) string {
+	var sb strings.Builder
+	sb.WriteString(workflowSessionPrompt)
+
+	var candidate string
+	if strings.TrimSpace(agentsFile) != "" {
+		candidate = agentsFile
+	} else if files := config.ResolveAgentsFiles(rootDir); len(files) > 0 {
+		candidate = files[0]
+	}
+	if candidate != "" {
+		if raw, err := os.ReadFile(candidate); err == nil && len(raw) > 0 {
+			sb.WriteString("\n\n## Project Guidelines\n")
+			sb.Write(raw)
+		}
+	}
+	return sb.String()
+}
+
+const workflowSessionPrompt = `## 会话执行指令
+1. 不要向用户提问，遇到歧义直接按现有代码上下文自主决策。
+2. 每个任务的实施都要沿用代码本身风格。
+3. 改动范围采用最小改动原则，非必要不增加无谓的抽象实体。
+4. 只关心本身分配到的任务，不触碰无关模块。
+5. 每次代码修改后调用 loop_verify(task_name) 执行脚本门禁验证；收到 RETRY 则按报错继续修复，仅在 PASS 或 STOP_* 时结束。`

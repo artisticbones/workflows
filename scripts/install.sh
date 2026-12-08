@@ -26,8 +26,7 @@ copy_if_missing() {
   fi
 }
 
-# 1. Root AGENTS.md & Makefile (only if missing)
-copy_if_missing "AGENTS.md"
+# 1. Makefile (only if missing; root AGENTS.md is for looper dev only, not injected)
 copy_if_missing "Makefile"
 
 # 2. Five-layer test scaffold (copy missing files only)
