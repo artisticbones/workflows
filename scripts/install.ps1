@@ -16,7 +16,6 @@ $SrcRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Write-Host "[Install] Transplanting 5-layer test scaffold to: $TargetRoot"
 
 $Files = @(
-    "AGENTS.md",
     "Makefile",
     "test\docker-compose.test.yml",
     "test\integration\order_repo_test.go",

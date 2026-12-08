@@ -9,6 +9,7 @@ import (
 	"github.com/artisticbones/workflows/internal/config"
 	"github.com/artisticbones/workflows/internal/gate"
 	"github.com/artisticbones/workflows/internal/sandbox"
+	"github.com/artisticbones/workflows/internal/state"
 	"github.com/spf13/cobra"
 )
 
@@ -57,7 +58,9 @@ var runCmd = &cobra.Command{
 
 			if cfg.CircuitBreaker.RollbackOnRegression && bestFails >= 0 && res.FailureCount > bestFails {
 				fmt.Printf("[looper run] Regression detected (%d > %d), rolling back...\n", res.FailureCount, bestFails)
-				_ = sb.RollbackToHead(cmd.Context(), wtPath)
+				if err := sb.RollbackToHead(cmd.Context(), wtPath); err == nil {
+					_ = state.MarkLastRolledBack(wtPath, taskName)
+				}
 			} else {
 				bestFails = res.FailureCount
 				_ = sb.Checkpoint(cmd.Context(), wtPath, fmt.Sprintf("loop: checkpoint round %d", res.Round))
@@ -65,7 +68,7 @@ var runCmd = &cobra.Command{
 
 			promptFile := filepath.Join(wtPath, ".loop", "state", taskName, fmt.Sprintf("prompt_%d.md", res.Round))
 			_ = os.MkdirAll(filepath.Dir(promptFile), 0o755)
-			promptContent := fmt.Sprintf("# Fix Errors (Round %d)\n\n%s\n\n## Error Tail\n```text\n%s\n```\n", res.Round, res.ActionableAdvice, res.ErrorTail)
+			promptContent := fmt.Sprintf("# Fix Errors (Round %d)\n\n## 会话执行指令\n- 不要向用户提问。\n- 每个任务的实施都要沿用代码本身风格。\n- 改动范围采用最小改动原则，非必要不增加无谓的抽象实体。\n- 只关心本身分配到的任务。\n\n%s\n\n## Error Tail\n```text\n%s\n```\n", res.Round, res.ActionableAdvice, res.ErrorTail)
 			if err := os.WriteFile(promptFile, []byte(promptContent), 0o644); err != nil {
 				return err
 			}

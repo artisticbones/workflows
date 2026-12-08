@@ -64,9 +64,9 @@ func (m *GitManager) Create(ctx context.Context, taskName string) (string, error
 	return wtPath, nil
 }
 
-// Checkpoint commits all current changes in worktreePath.
+// Checkpoint commits all current changes in worktreePath while excluding .loop/state/.
 func (m *GitManager) Checkpoint(ctx context.Context, worktreePath, msg string) error {
-	if _, err := runGit(ctx, worktreePath, "add", "-A"); err != nil {
+	if _, err := runGit(ctx, worktreePath, "add", "-A", "--", ".", ":(exclude).loop/state"); err != nil {
 		return fmt.Errorf("git add: %w", err)
 	}
 	if _, err := runGit(ctx, worktreePath, "commit", "-m", msg, "--allow-empty"); err != nil {
@@ -83,7 +83,7 @@ func (m *GitManager) RollbackToHead(ctx context.Context, worktreePath string) er
 	return nil
 }
 
-// GuardProtected checks git diff --name-only and reverts any modified file matching patterns.
+// GuardProtected checks unstaged and staged git diffs and reverts any modified file matching patterns.
 func (m *GitManager) GuardProtected(ctx context.Context, worktreePath string, patterns []string) ([]string, error) {
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	for _, p := range patterns {
@@ -94,19 +94,35 @@ func (m *GitManager) GuardProtected(ctx context.Context, worktreePath string, pa
 		compiled = append(compiled, re)
 	}
 
-	out, err := runGit(ctx, worktreePath, "diff", "--name-only")
+	unstagedOut, err := runGit(ctx, worktreePath, "diff", "--name-only")
 	if err != nil {
 		return nil, fmt.Errorf("git diff: %w", err)
 	}
+	stagedOut, err := runGit(ctx, worktreePath, "diff", "--cached", "--name-only")
+	if err != nil {
+		return nil, fmt.Errorf("git diff --cached: %w", err)
+	}
+
+	seen := make(map[string]struct{})
+	var candidates []string
+	for _, raw := range []string{unstagedOut, stagedOut} {
+		for _, line := range strings.Split(raw, "\n") {
+			file := strings.TrimSpace(line)
+			if file == "" {
+				continue
+			}
+			if _, ok := seen[file]; !ok {
+				seen[file] = struct{}{}
+				candidates = append(candidates, file)
+			}
+		}
+	}
 
 	var violated []string
-	for _, line := range strings.Split(out, "\n") {
-		file := strings.TrimSpace(line)
-		if file == "" {
-			continue
-		}
+	for _, file := range candidates {
 		normalized := filepath.ToSlash(file)
 		if matchesAny(normalized, compiled) {
+			_, _ = runGit(ctx, worktreePath, "reset", "HEAD", "--", file)
 			if _, err := runGit(ctx, worktreePath, "checkout", "--", file); err != nil {
 				return violated, fmt.Errorf("revert protected file %s: %w", file, err)
 			}

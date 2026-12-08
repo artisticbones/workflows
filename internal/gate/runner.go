@@ -206,16 +206,21 @@ func hashNormalized(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-var failPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`--- FAIL:`),
-	regexp.MustCompile(`(?m)^FAIL\t`),
-	regexp.MustCompile(`AssertionError`),
-	regexp.MustCompile(`\bFAILED\b`),
-}
+var (
+	goTestFailRe  = regexp.MustCompile(`--- FAIL:`)
+	goPkgFailRe   = regexp.MustCompile(`(?m)^FAIL\t`)
+	otherFailRes  = []*regexp.Regexp{
+		regexp.MustCompile(`AssertionError`),
+		regexp.MustCompile(`\bFAILED\b`),
+	}
+)
 
 func countFailures(s string) int {
-	total := 0
-	for _, re := range failPatterns {
+	total := len(goTestFailRe.FindAllStringIndex(s, -1))
+	if total == 0 {
+		total += len(goPkgFailRe.FindAllStringIndex(s, -1))
+	}
+	for _, re := range otherFailRes {
 		total += len(re.FindAllStringIndex(s, -1))
 	}
 	if total == 0 {

@@ -2,10 +2,8 @@ package cmd
 
 import (
 	"fmt"
-	"os/exec"
-	"strings"
 
-	"github.com/artisticbones/workflows/internal/config"
+	"github.com/artisticbones/workflows/internal/gate"
 	"github.com/spf13/cobra"
 )
 
@@ -13,31 +11,35 @@ var doctorCmd = &cobra.Command{
 	Use:   "doctor",
 	Short: "Check git, repository status, and .loop/config.yaml health",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		dir := workingDir()
-		ok := true
+		rep := gate.RunDoctor(cmd.Context(), workingDir())
 
-		if out, err := exec.Command("git", "--version").CombinedOutput(); err != nil {
-			fmt.Printf("[FAIL] git: %v\n", err)
-			ok = false
+		if rep.GitOK {
+			fmt.Printf("[PASS] %s\n", rep.GitVersion)
 		} else {
-			fmt.Printf("[PASS] %s\n", strings.TrimSpace(string(out)))
+			fmt.Printf("[FAIL] git: %s\n", rep.GitError)
 		}
 
-		if err := exec.Command("git", "-C", dir, "rev-parse", "--is-inside-work-tree").Run(); err != nil {
-			fmt.Println("[WARN] current directory is not a git repository (worktree & guard disabled)")
-		} else {
+		if rep.IsGitRepo {
 			fmt.Println("[PASS] git repository detected")
-		}
-
-		cfg, err := config.Load(dir)
-		if err != nil {
-			fmt.Printf("[FAIL] config: %v\n", err)
-			ok = false
 		} else {
-			fmt.Printf("[PASS] config loaded (max_rounds=%d, test_cmd=%q)\n", cfg.CircuitBreaker.MaxRounds, cfg.Gates.TestCmd)
+			fmt.Println("[WARN] current directory is not a git repository (worktree & guard disabled)")
 		}
 
-		if !ok {
+		if rep.ConfigOK {
+			fmt.Printf("[PASS] config loaded (max_rounds=%d, test_cmd=%q)\n", rep.MaxRounds, rep.TestCmd)
+		} else {
+			fmt.Printf("[FAIL] config: %s\n", rep.ConfigError)
+		}
+
+		if rep.TestCmdBinary != "" {
+			if rep.TestCmdExecutable {
+				fmt.Printf("[PASS] test_cmd executable %q found\n", rep.TestCmdBinary)
+			} else {
+				fmt.Printf("[FAIL] test_cmd executable %q not found: %s\n", rep.TestCmdBinary, rep.TestCmdError)
+			}
+		}
+
+		if !rep.Healthy() {
 			return fmt.Errorf("doctor checks failed")
 		}
 		return nil

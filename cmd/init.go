@@ -7,11 +7,21 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var (
+	initLang       string
+	initAgentsFile string
+	initForce      bool
+)
+
 var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "Initialize .loop/config.yaml, SPEC.md, and AGENTS.md",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		created, err := config.InitDefault(workingDir())
+		created, err := config.InitWithOptions(workingDir(), config.InitOptions{
+			Lang:       initLang,
+			AgentsFile: initAgentsFile,
+			Force:      initForce,
+		})
 		if err != nil {
 			return err
 		}
@@ -27,5 +37,8 @@ var initCmd = &cobra.Command{
 }
 
 func init() {
+	initCmd.Flags().StringVar(&initLang, "lang", "auto", "Language preset (auto, go, node, python, rust, generic)")
+	initCmd.Flags().StringVar(&initAgentsFile, "agents", "", "Path to custom AGENTS.md / agent.md template")
+	initCmd.Flags().BoolVar(&initForce, "force", false, "Overwrite existing config.yaml (and AGENTS.md if --agents is set)")
 	rootCmd.AddCommand(initCmd)
 }
