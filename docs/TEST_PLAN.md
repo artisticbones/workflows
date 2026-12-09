@@ -16,9 +16,11 @@
 | `AC-05` | `pkg/gate` | 最大轮次熔断 | 第 2 轮达到上限返回 `STOP_MAX_ROUNDS` |
 | `AC-06` | `pkg/gate` | 命令超时进程树中止 | 约 1s 内中止并返回含 `command timed out` 的非 `PASS` 结果 |
 | `AC-07` | `pkg/sandbox` | Worktree 创建与清理 | 创建 `../wt-<task>` 与 `loop/<task>`，清理后均不存在 |
-| `AC-08` | `pkg/mcp` | MCP Tools 与 Prompt 注册 | 包含 `loop_doctor`、`loop_verify`、`loop_start`、`loop_cleanup`、`loop_workflow` |
+| `AC-08` | `pkg/mcp` | MCP Tools 与 Prompt 注册 | 包含 `loop_doctor`、`loop_verify`、`loop_report`、`loop_start`、`loop_cleanup`、`loop_workflow` |
 | `AC-09`–`AC-10` | `pkg/config` | 多语言探测、自定义 `agent.md` 与最小配置隔离 | 正确探测 Python/Node，不泄漏 Go 默认值 |
 | `AC-11`–`AC-15` | `pkg/audit` | 提示词与命令对冲审查 | 默认 `AGENTS.md` 零误报，准确检出交互/测试/语言正则冲突 |
+| `AC-16` | `pkg/gate` | 多阶段流水线推进与循环打补丁回滚 | 阶段通过推进 `STAGE_PASSED`、非阻断阶段循环打补丁回滚 `STAGE_ROLLED_BACK` 并继续后续阶段 |
+| `AC-17` | `pkg/report` | 确定性无建议交付报告 (`REPORT.md`) | 计算阶段完成率、标注历史代码关联且不包含修复建议 |
 
 ## 2. 验证命令
 ```bash

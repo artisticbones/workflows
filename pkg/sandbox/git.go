@@ -12,22 +12,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/artisticbones/workflows/pkg/config"
 )
 
-// Manager manages Git Worktree sandboxes and protected-file anti-cheat rollbacks.
-type Manager interface {
-	Create(ctx context.Context, taskName string) (worktreePath string, err error)
-	Checkpoint(ctx context.Context, worktreePath, msg string) error
-	HeadCommit(ctx context.Context, worktreePath string) (string, error)
-	RollbackToHead(ctx context.Context, worktreePath string) error
-	RollbackToCommit(ctx context.Context, worktreePath, commit string) error
-	ChangedFiles(ctx context.Context, worktreePath, sinceCommit string) ([]string, error)
-	FileHistory(ctx context.Context, worktreePath, baseCommit, file string) (bool, string)
-	GuardProtected(ctx context.Context, worktreePath string, patterns []string) ([]string, error)
-	Cleanup(ctx context.Context, taskName string, merge, force bool) error
-}
-
-// GitManager implements Manager using git CLI commands.
+// GitManager manages Git Worktree sandboxes and protected-file anti-cheat rollbacks using git CLI commands.
 type GitManager struct {
 	RootDir string
 }
@@ -60,9 +49,9 @@ func (m *GitManager) Create(ctx context.Context, taskName string) (string, error
 		return "", fmt.Errorf("create worktree: %w", err)
 	}
 
-	srcLoop := filepath.Join(m.RootDir, ".loop")
+	srcLoop := filepath.Join(m.RootDir, config.LoopDirName)
 	if info, err := os.Stat(srcLoop); err == nil && info.IsDir() {
-		dstLoop := filepath.Join(wtPath, ".loop")
+		dstLoop := filepath.Join(wtPath, config.LoopDirName)
 		if err := copyDir(srcLoop, dstLoop); err != nil {
 			return "", fmt.Errorf("sync .loop to worktree: %w", err)
 		}
@@ -78,7 +67,8 @@ func (m *GitManager) Create(ctx context.Context, taskName string) (string, error
 
 // Checkpoint commits all current changes in worktreePath while excluding .loop/state/.
 func (m *GitManager) Checkpoint(ctx context.Context, worktreePath, msg string) error {
-	if _, err := runGit(ctx, worktreePath, "add", "-A", "--", ".", ":(exclude).loop/state"); err != nil {
+	excludeArg := ":(exclude)" + config.LoopDirName + "/state"
+	if _, err := runGit(ctx, worktreePath, "add", "-A", "--", ".", excludeArg); err != nil {
 		return fmt.Errorf("git add: %w", err)
 	}
 	if _, err := runGit(ctx, worktreePath, "commit", "-m", msg, "--allow-empty"); err != nil {
@@ -96,11 +86,6 @@ func (m *GitManager) HeadCommit(ctx context.Context, worktreePath string) (strin
 	return strings.TrimSpace(out), nil
 }
 
-// RollbackToHead discards uncommitted and untracked changes in worktreePath while preserving .loop/state/.
-func (m *GitManager) RollbackToHead(ctx context.Context, worktreePath string) error {
-	return m.RollbackToCommit(ctx, worktreePath, "HEAD")
-}
-
 // RollbackToCommit resets worktreePath back to commit and removes untracked files except .loop/state/.
 func (m *GitManager) RollbackToCommit(ctx context.Context, worktreePath, commit string) error {
 	if strings.TrimSpace(commit) == "" {
@@ -109,7 +94,7 @@ func (m *GitManager) RollbackToCommit(ctx context.Context, worktreePath, commit 
 	if _, err := runGit(ctx, worktreePath, "reset", "--hard", commit); err != nil {
 		return fmt.Errorf("git reset %s: %w", commit, err)
 	}
-	if _, err := runGit(ctx, worktreePath, "clean", "-fd", "--exclude=.loop/state"); err != nil {
+	if _, err := runGit(ctx, worktreePath, "clean", "-fd", "--exclude="+config.LoopDirName+"/state"); err != nil {
 		return fmt.Errorf("git clean: %w", err)
 	}
 	return nil
@@ -117,29 +102,35 @@ func (m *GitManager) RollbackToCommit(ctx context.Context, worktreePath, commit 
 
 // ChangedFiles returns sorted modified and untracked file paths relative to worktreePath since sinceCommit.
 func (m *GitManager) ChangedFiles(ctx context.Context, worktreePath, sinceCommit string) ([]string, error) {
+	statePrefix := config.LoopDirName + "/state/"
 	seen := make(map[string]struct{})
 	addLines := func(raw string) {
 		for _, line := range strings.Split(raw, "\n") {
 			f := filepath.ToSlash(strings.TrimSpace(line))
-			if f == "" || strings.HasPrefix(f, ".loop/state/") {
+			if f == "" || strings.HasPrefix(f, statePrefix) {
 				continue
 			}
 			seen[f] = struct{}{}
 		}
 	}
 
+	var diffArgs []string
 	if sinceCommit != "" {
-		if out, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "diff", "--name-only", sinceCommit); err == nil {
-			addLines(out)
-		}
+		diffArgs = []string{"-c", "core.quotepath=false", "diff", "--name-only", sinceCommit}
 	} else {
-		if out, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "diff", "--name-only"); err == nil {
-			addLines(out)
-		}
+		diffArgs = []string{"-c", "core.quotepath=false", "diff", "--name-only"}
 	}
-	if out, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"); err == nil {
-		addLines(out)
+	diffOut, err := runGit(ctx, worktreePath, diffArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("list changed files: %w", err)
 	}
+	addLines(diffOut)
+
+	untrackedOut, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, fmt.Errorf("list untracked files: %w", err)
+	}
+	addLines(untrackedOut)
 
 	files := make([]string, 0, len(seen))
 	for f := range seen {
