@@ -74,10 +74,11 @@ type CircuitBreakerConfig struct {
 	RollbackOnRegression bool `yaml:"rollback_on_regression"`
 }
 
-// AgentsConfig configures headless CLI adapters for outer-loop execution.
+// AgentsConfig configures headless CLI adapters for outer-loop execution and read-only audits.
 type AgentsConfig struct {
-	Default  string              `yaml:"default"`
-	Commands map[string][]string `yaml:"commands"`
+	Default       string              `yaml:"default"`
+	Commands      map[string][]string `yaml:"commands"`
+	AuditCommands map[string][]string `yaml:"audit_commands,omitempty"`
 }
 
 // InitOptions configures how looper init generates .loop/ files.
@@ -388,7 +389,11 @@ func defaultAgentsConfig() AgentsConfig {
 			"claude": {"claude", "-p", "{{PROMPT}}", "--permission-mode", "acceptEdits"},
 			"gemini": {"gemini", "-p", "{{PROMPT}}", "-y"},
 			"codex":  {"codex", "exec", "{{PROMPT}}", "--full-auto"},
-			"aider":  {"aider", "--yes-always", "--no-auto-commits", "--message-file", "{{PROMPT_FILE}}"},
+		},
+		AuditCommands: map[string][]string{
+			"claude": {"claude", "-p", "{{PROMPT}}", "--permission-mode", "plan", "--tools", ""},
+			"gemini": {"gemini", "-p", "{{PROMPT}}", "--approval-mode", "plan"},
+			"codex":  {"codex", "exec", "{{PROMPT}}", "--sandbox", "read-only", "--skip-git-repo-check"},
 		},
 	}
 }

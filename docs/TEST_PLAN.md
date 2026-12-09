@@ -18,7 +18,7 @@
 | `AC-07` | `pkg/sandbox` | Worktree 创建与清理 | 创建 `../wt-<task>` 与 `loop/<task>`，清理后均不存在 |
 | `AC-08` | `pkg/mcp` | MCP Tools 与 Prompt 注册 | 包含 `loop_doctor`、`loop_verify`、`loop_start`、`loop_cleanup`、`loop_workflow` |
 | `AC-09`–`AC-10` | `pkg/config` | 多语言探测、自定义 `agent.md` 与最小配置隔离 | 正确探测 Python/Node，不泄漏 Go 默认值 |
-| `AC-11`–`AC-15` | `pkg/audit` | 提示词与命令对冲审查 | 默认 `AGENTS.md` 零误报，准确检出交互/测试/语言正则冲突 |
+| `AC-11`–`AC-15` | `pkg/audit` | 资产聚合去重、JSON 审查结果提取、空临时目录隔离执行与 `HasHighRisk` 强制阻断 | 正确收集并去重资产、拒绝非法目录/缺失技能路径、在含噪声输出中稳定提取裁决 JSON、隔离目录不污染目标仓库 |
 
 ## 2. 验证命令
 ```bash
