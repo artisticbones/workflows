@@ -34,6 +34,12 @@ func TestConfig_InitDefaultAndLoad(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, 5, cfg.CircuitBreaker.MaxRounds)
 			require.NotEmpty(t, cfg.Gates.ProtectedRegex)
+			require.Contains(t, cfg.Agents.AuditCommands, "claude")
+			require.Contains(t, cfg.Agents.AuditCommands, "gemini")
+			require.Contains(t, cfg.Agents.AuditCommands, "codex")
+			require.Contains(t, cfg.Agents.AuditCommands["codex"], "--skip-git-repo-check")
+			require.NotContains(t, cfg.Agents.Commands, "aider")
+			require.NotContains(t, cfg.Agents.AuditCommands, "aider")
 			require.Equal(t, filepath.Join(dir, ".loop", "config.yaml"), ConfigPath(dir))
 		})
 	}

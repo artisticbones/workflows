@@ -27,12 +27,21 @@ func NewRunner(cfg *config.Config) *Runner {
 
 // Execute runs the configured agent CLI inside workDir with the given promptFile.
 func (r *Runner) Execute(ctx context.Context, agentName, workDir, promptFile string) (string, error) {
+	return r.executeWithCommands(ctx, r.Config.Agents.Commands, "agents.commands", agentName, workDir, promptFile)
+}
+
+// ExecuteAudit runs the configured read-only audit agent CLI inside workDir with the given promptFile.
+func (r *Runner) ExecuteAudit(ctx context.Context, agentName, workDir, promptFile string) (string, error) {
+	return r.executeWithCommands(ctx, r.Config.Agents.AuditCommands, "agents.audit_commands", agentName, workDir, promptFile)
+}
+
+func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]string, configKey, agentName, workDir, promptFile string) (string, error) {
 	if agentName == "" {
 		agentName = r.Config.Agents.Default
 	}
-	tpl, ok := r.Config.Agents.Commands[agentName]
+	tpl, ok := commands[agentName]
 	if !ok || len(tpl) == 0 {
-		return "", fmt.Errorf("unsupported agent %q: not configured in agents.commands", agentName)
+		return "", fmt.Errorf("unsupported agent %q: not configured in %s", agentName, configKey)
 	}
 
 	promptBytes, err := os.ReadFile(promptFile)

@@ -18,7 +18,7 @@
 - **REQ-03 (门禁与熔断)**：WHEN 执行 `looper verify --task <name> [--json]`，THE SYSTEM SHALL 优先解析 `../wt-<task>`，带超时与进程树清理运行 `lint_cmd` 与 `test_cmd`，输出 `PASS` / `RETRY` / `STOP_CIRCUIT_BREAKER` / `STOP_MAX_ROUNDS` 并落盘 `.loop/state/<task>/evidence.json`。
 - **REQ-04 (MCP Server)**：WHEN 执行 `looper mcp [--dir <target>]`，THE SYSTEM SHALL 以 stdio 模式暴露 `loop_doctor`、`loop_verify`、`loop_start`、`loop_cleanup` 与动态加载用户 `AGENTS.md` 的 `loop_workflow` Prompt。
 - **REQ-05 (Worktree 沙箱与外循环)**：WHEN 执行 `looper start` / `run` / `cleanup`，THE SYSTEM SHALL 在 `../wt-<task>`（`loop/<task>` 分支）中执行，排除 `.loop/state` 的 Checkpoint 提交，并在失败数退化时 `git reset --hard HEAD` 回滚并标记 `rolled_back=true`。
-- **REQ-06 (提示词与命令对冲审查)**：WHEN 执行 `looper audit [--skills] [--agents] [--json]`，THE SYSTEM SHALL 静态扫描 `AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml`，拦截 `HIGH` 级规则/参数对冲。
+- **REQ-06 (提示词与命令对冲审查)**：WHEN 执行 `looper audit [--agent <name>] [--skills] [--agents] [--include-global-skills] [--prompt-only] [--json]`，THE SYSTEM SHALL 汇总 `SessionGuidelines`、`AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml` 并在空临时目录中通过配置项 `agents.audit_commands` 调用只读 Agent CLI 输出结构化 JSON 审查报告，存在 `HIGH` 风险时返回非 0 退出码。
 
 ## 4. 目录结构
 ```text
