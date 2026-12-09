@@ -86,7 +86,7 @@ gates:
 | 运行模式 | 适用工具 | 接入方式 | 典型场景 |
 | :--- | :--- | :--- | :--- |
 | **内循环模式（MCP Server）** | Cursor、Claude Code、Gemini CLI、Windsurf | `looper mcp --dir <目标仓库>` | 日常对话式开发，通过 `loop_workflow` 注入会话指令，改完后调 `loop_verify` |
-| **外循环模式（Headless CLI）** | `claude`、`codex`、`gemini`、`aider` | `looper run <task> --dir <目标仓库>` | 复杂功能 / 重构无人值守挂机，每轮清空上下文防污染 |
+| **外循环模式（Headless CLI）** | `claude`、`codex`、`gemini` | `looper run <task> --dir <目标仓库>` | 复杂功能 / 重构无人值守挂机，每轮清空上下文防污染 |
 
 ---
 
@@ -145,11 +145,18 @@ looper cleanup feat-order --dir /path/to/target-project --merge
 
 ## 提示词与命令对冲审查（`looper audit`）
 
-在黑盒执行前，零 Token 静态扫描 `AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml`，提前拦截可能导致反复弥补的规则对冲：
-- `CONFLICT_INTERACTION`（HIGH）：零打断规则 vs 询问用户确认
-- `CONFLICT_TEST_MUTATION`（HIGH）：严禁修改测试 vs 更新测试断言
-- `CONFLICT_CMD_INTERACTIVE`（HIGH）：零打断策略 vs Agent CLI 缺少免审批参数（拦截 `plan`/`default` 等交互模式）
-- `CONFLICT_GIT_AUTOCOMMIT` / `CONFLICT_DEPENDENCY_SCOPE` / `CONFLICT_PROTECTED_MISMATCH`（MEDIUM）
+在黑盒执行前，汇总目标项目的 `SessionGuidelines`、`AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml`，在**独立空临时目录**中调用指定 Agent CLI 做**只读语义对冲审查**（彻底杜绝误改目标项目代码，且无需维护脆弱的硬编码正则）：
+
+```bash
+# 调用默认（或指定）Agent CLI 做只读语义审查，存在 HIGH 冲突返回非 0
+looper audit --dir /path/to/your-project --agent codex
+
+# 按需纳入全局用户级 Skills（~/.agents/skills 等）
+looper audit --dir /path/to/your-project --include-global-skills
+
+# 仅输出组装好的审查 Prompt（方便调试或直接贴入客户端对话）
+looper audit --dir /path/to/your-project --prompt-only
+```
 
 ---
 

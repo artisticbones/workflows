@@ -18,7 +18,7 @@
 - **REQ-03 (多阶段门禁、循环打补丁回滚与交付报告)**：WHEN 执行 `looper verify --task <name> [--stage <stage>] [--json]`，THE SYSTEM SHALL 优先解析 `../wt-<task>`，按序推进 `gates.stages`（`unit`/`mock`/`smoke`/`e2e`，若未配置则回退单阶段 `test_cmd`），在首阶段带超时与进程树清理运行 `lint_cmd`，输出 `PASS` / `STAGE_PASSED` / `STAGE_ROLLED_BACK` / `RETRY` / `STOP_CIRCUIT_BREAKER` / `STOP_MAX_ROUNDS` 并落盘 `.loop/state/<task>/evidence.json`；当检测到循环打补丁（同错震荡、失败数退化、同文件原地打转）或超 `max_rounds` 时，回滚当前阶段至阶段入口提交 `EntryCommit`，并在流水线终止或全部通过时生成无建议纯事实 `.loop/state/<task>/REPORT.md`（亦可由 `looper report --task <name>` 按需生成）。
 - **REQ-04 (MCP Server)**：WHEN 执行 `looper mcp [--dir <target>]`，THE SYSTEM SHALL 以 stdio 模式暴露 `loop_doctor`、`loop_verify`、`loop_report`、`loop_start`、`loop_cleanup` 与动态加载用户 `AGENTS.md` 的 `loop_workflow` Prompt。
 - **REQ-05 (Worktree 沙箱与外循环)**：WHEN 执行 `looper start` / `run` / `cleanup`，THE SYSTEM SHALL 在 `../wt-<task>`（`loop/<task>` 分支）中执行，排除 `.loop/state` 的阶段 Checkpoint 提交，并由门禁引擎在触发循环打补丁或超轮次时回滚阶段入口并标记 `rolled_back=true`。
-- **REQ-06 (提示词与命令对冲审查)**：WHEN 执行 `looper audit [--skills] [--agents] [--json]`，THE SYSTEM SHALL 静态扫描 `AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml`，拦截 `HIGH` 级规则/参数对冲。
+- **REQ-06 (提示词与命令对冲审查)**：WHEN 执行 `looper audit [--agent <name>] [--skills] [--agents] [--include-global-skills] [--prompt-only] [--json]`，THE SYSTEM SHALL 汇总 `SessionGuidelines`、`AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml` 并在空临时目录中通过配置项 `agents.audit_commands` 调用只读 Agent CLI 输出结构化 JSON 审查报告，存在 `HIGH` 风险时返回非 0 退出码。
 
 ## 4. 目录结构
 ```text
