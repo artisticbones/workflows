@@ -13,4 +13,4 @@ test-fuzz:
 	go test -fuzz=. -fuzztime=10s ./pkg/...
 
 build:
-	go build -o looper .
+	go build -o looper ./cmd/looper
