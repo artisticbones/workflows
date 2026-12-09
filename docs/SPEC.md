@@ -22,8 +22,9 @@
 
 ## 4. 目录结构
 ```text
-main.go
-cmd/        # root, init, doctor, start, verify, run, cleanup, mcp, audit
+cmd/
+├── looper/main.go      # 二进制入口 (looper)
+└── *.go                # root, init, doctor, start, verify, run, report, cleanup, mcp, audit
 pkg/
 ├── config/ # YAML 配置、LanguageSpec、SessionGuidelines
 ├── state/  # evidence.json 持久化与 MarkLastRolledBack

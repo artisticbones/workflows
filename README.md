@@ -93,8 +93,8 @@ gates:
 ## 快速开始
 
 ```bash
-# 安装
-go install github.com/artisticbones/workflows@latest
+# 安装（产物名称为 looper）
+go install github.com/artisticbones/workflows/cmd/looper@latest
 
 # 在目标项目中初始化（自动探测 go/node/python/rust，支持自定义 AGENTS.md）
 looper init --dir /path/to/your-project --lang auto --agents ./my-agent.md
@@ -157,8 +157,9 @@ looper cleanup feat-order --dir /path/to/target-project --merge
 
 ```text
 .
-├── main.go
-├── cmd/                # 纯 Cobra 参数解析薄壳 (init/doctor/start/verify/run/report/cleanup/mcp/audit)
+├── cmd/
+│   ├── looper/main.go  # 二进制入口 (go install .../cmd/looper -> looper)
+│   └── *.go            # 纯 Cobra 参数解析薄壳 (init/doctor/start/verify/run/report/cleanup/mcp/audit)
 ├── pkg/
 │   ├── config/         # .loop/config.yaml、多语言 stages 预设与共享 SessionGuidelines
 │   ├── state/          # .loop/state/<task>/{evidence.json, prompt_<n>.md, REPORT.md}
