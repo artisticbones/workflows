@@ -30,6 +30,10 @@ func TestConfig_InitDefaultAndLoad(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, createdAgain)
 
+			overwritten, err := InitWithOptions(dir, InitOptions{Force: true})
+			require.NoError(t, err)
+			require.Len(t, overwritten, 3)
+
 			cfg, err := Load(dir)
 			require.NoError(t, err)
 			require.Equal(t, 5, cfg.CircuitBreaker.MaxRounds)

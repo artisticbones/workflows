@@ -39,6 +39,34 @@ const (
 	DecisionStopMaxRounds Decision = "STOP_MAX_ROUNDS"
 )
 
+type patchLoopFinding struct {
+	detected bool
+	reason   string
+}
+
+type stageRunContext struct {
+	ev            *state.Evidence
+	st            *state.StageState
+	stages        []config.StageConfig
+	stageIdx      int
+	explicitStage string
+	res           *VerifyResult
+}
+
+func (sc *stageRunContext) stageCfg() config.StageConfig {
+	return sc.stages[sc.stageIdx]
+}
+
+func (sc *stageRunContext) allStagesCompleted() bool {
+	for _, s := range sc.stages {
+		st, ok := sc.ev.Stages[s.Name]
+		if !ok || (st.Status != state.StagePassed && st.Status != state.StageRolledBack) {
+			return false
+		}
+	}
+	return true
+}
+
 // VerifyResult holds the structured evidence for one verification round.
 type VerifyResult struct {
 	Stage            string   `json:"stage"`
@@ -60,11 +88,11 @@ type VerifyResult struct {
 type GateRunner struct {
 	WorkDir string
 	Config  *config.Config
-	Sandbox sandbox.Manager
+	Sandbox *sandbox.GitManager
 }
 
 // NewGateRunner constructs a GateRunner anchored at workDir.
-func NewGateRunner(workDir string, cfg *config.Config, sb sandbox.Manager) *GateRunner {
+func NewGateRunner(workDir string, cfg *config.Config, sb *sandbox.GitManager) *GateRunner {
 	return &GateRunner{
 		WorkDir: workDir,
 		Config:  cfg,
@@ -95,62 +123,15 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	}
 	st := ev.Stage(stageCfg.Name)
 
-	// Record task base commit and stage-entry checkpoint commit once.
-	if r.Sandbox != nil {
-		if ev.BaseCommit == "" {
-			if head, headErr := r.Sandbox.HeadCommit(ctx, r.WorkDir); headErr == nil {
-				ev.BaseCommit = head
-			}
-		}
-		if st.EntryCommit == "" {
-			if head, headErr := r.Sandbox.HeadCommit(ctx, r.WorkDir); headErr == nil {
-				st.EntryCommit = head
-			}
-		}
+	violated, touchedFiles, err := r.prepareSandboxState(ctx, ev, st)
+	if err != nil {
+		return nil, err
 	}
 
 	ev.CurrentRound++
 	st.Round++
 
-	var violated []string
-	if r.Sandbox != nil && len(r.Config.Gates.ProtectedRegex) > 0 {
-		violated, err = r.Sandbox.GuardProtected(ctx, r.WorkDir, r.Config.Gates.ProtectedRegex)
-		if err != nil {
-			return nil, fmt.Errorf("guard protected files: %w", err)
-		}
-	}
-
-	var touchedFiles []string
-	if r.Sandbox != nil {
-		if files, chErr := r.Sandbox.ChangedFiles(ctx, r.WorkDir, st.EntryCommit); chErr == nil {
-			touchedFiles = files
-			st.AllTouchedFiles = mergeUnique(st.AllTouchedFiles, files)
-		}
-	}
-
-	timeout := r.Config.Gates.Timeout()
-	var combined strings.Builder
-	passed := true
-
-	if lint := strings.TrimSpace(r.Config.Gates.LintCmd); lint != "" && stageIdx == 0 {
-		out, runErr := runShell(ctx, r.WorkDir, lint, timeout)
-		combined.WriteString(out)
-		if runErr != nil {
-			passed = false
-			combined.WriteString("\n[lint error] " + runErr.Error() + "\n")
-		}
-	}
-
-	if passed {
-		if cmdStr := strings.TrimSpace(stageCfg.Cmd); cmdStr != "" {
-			out, runErr := runShell(ctx, r.WorkDir, cmdStr, timeout)
-			combined.WriteString(out)
-			if runErr != nil {
-				passed = false
-				combined.WriteString("\n[stage error] " + runErr.Error() + "\n")
-			}
-		}
-	}
+	rawOut, passed := r.runStageCommands(ctx, stageIdx, stageCfg)
 
 	res := &VerifyResult{
 		Stage:         stageCfg.Name,
@@ -162,77 +143,23 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		res.ViolatedFiles = []string{}
 	}
 
-	generateReport := false
+	sc := &stageRunContext{
+		ev:            ev,
+		st:            st,
+		stages:        stages,
+		stageIdx:      stageIdx,
+		explicitStage: stageName,
+		res:           res,
+	}
 
+	var generateReport bool
 	if passed {
-		st.Status = state.StagePassed
-		st.ErrorHashes = nil
-		st.LastTouchedFiles = nil
-		ev.LastErrorHash = ""
-		if r.Sandbox != nil {
-			_ = r.Sandbox.Checkpoint(ctx, r.WorkDir, fmt.Sprintf("loop: stage %s passed", stageCfg.Name))
-		}
-		if stageIdx+1 < len(stages) && stageName == "" {
-			ev.CurrentStageIndex = stageIdx + 1
-			res.Decision = DecisionStagePassed
-			res.NextStage = stages[stageIdx+1].Name
-			res.ActionableAdvice = fmt.Sprintf("Stage %q passed. Proceed to next stage %q.", stageCfg.Name, res.NextStage)
-		} else {
-			ev.CurrentStageIndex = len(stages)
-			res.Decision = DecisionPass
-			res.ActionableAdvice = "All pipeline stages passed. Report generated."
-			generateReport = true
-		}
+		generateReport, err = r.handleStagePass(ctx, sc)
 	} else {
-		rawOut := combined.String()
-		res.ErrorTail = tailLines(rawOut, 80)
-		res.ErrorHash = hashNormalized(res.ErrorTail)
-		res.FailureCount = countFailures(rawOut)
-		st.LastErrorTail = res.ErrorTail
-
-		patchLoopReason := detectPatchLoop(st, r.Config.CircuitBreaker, res.ErrorHash, res.FailureCount, touchedFiles)
-		hitMaxRounds := st.Round >= r.Config.CircuitBreaker.MaxRounds
-
-		if patchLoopReason != "" || hitMaxRounds {
-			reason := patchLoopReason
-			if reason == "" {
-				reason = fmt.Sprintf("MAX_ROUNDS_EXCEEDED (%d/%d)", st.Round, r.Config.CircuitBreaker.MaxRounds)
-			}
-			if r.Sandbox != nil && st.EntryCommit != "" {
-				if rbErr := r.Sandbox.RollbackToCommit(ctx, r.WorkDir, st.EntryCommit); rbErr != nil {
-					return nil, fmt.Errorf("rollback stage %s to %s: %w", stageCfg.Name, st.EntryCommit, rbErr)
-				}
-			}
-			st.Status = state.StageRolledBack
-			st.RollbackReason = reason
-			res.RolledBack = true
-			res.RollbackReason = reason
-
-			if stageCfg.ContinueOnFail && stageIdx+1 < len(stages) && stageName == "" {
-				ev.CurrentStageIndex = stageIdx + 1
-				res.Decision = DecisionStageRolledBack
-				res.NextStage = stages[stageIdx+1].Name
-				res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s). Recorded for human decision; continue to stage %q.", stageCfg.Name, reason, res.NextStage)
-			} else {
-				if patchLoopReason != "" {
-					res.Decision = DecisionStopCircuitBreaker
-				} else {
-					res.Decision = DecisionStopMaxRounds
-				}
-				res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s). Pipeline stopped and report generated for human decision.", stageCfg.Name, reason)
-				generateReport = true
-			}
-		} else {
-			res.Decision = DecisionRetry
-			res.ActionableAdvice = fmt.Sprintf("Fix errors in stage %q shown in error_tail, then call verify again.", stageCfg.Name)
-		}
-
-		if st.BestFailureCount < 0 || res.FailureCount < st.BestFailureCount {
-			st.BestFailureCount = res.FailureCount
-		}
-		st.ErrorHashes = append(st.ErrorHashes, res.ErrorHash)
-		st.LastTouchedFiles = touchedFiles
-		ev.LastErrorHash = res.ErrorHash
+		generateReport, err = r.handleStageFail(ctx, sc, rawOut, touchedFiles)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	ev.History = append(ev.History, state.RoundRecord{
@@ -262,17 +189,172 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	return res, nil
 }
 
-func detectPatchLoop(st *state.StageState, cb config.CircuitBreakerConfig, errorHash string, failureCount int, touchedFiles []string) string {
+func (r *GateRunner) prepareSandboxState(ctx context.Context, ev *state.Evidence, st *state.StageState) ([]string, []string, error) {
+	if r.Sandbox == nil {
+		return nil, nil, nil
+	}
+	if ev.BaseCommit == "" || st.EntryCommit == "" {
+		head, err := r.Sandbox.HeadCommit(ctx, r.WorkDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("record git head commit: %w", err)
+		}
+		if ev.BaseCommit == "" {
+			ev.BaseCommit = head
+		}
+		if st.EntryCommit == "" {
+			st.EntryCommit = head
+		}
+	}
+
+	var violated []string
+	if len(r.Config.Gates.ProtectedRegex) > 0 {
+		var err error
+		violated, err = r.Sandbox.GuardProtected(ctx, r.WorkDir, r.Config.Gates.ProtectedRegex)
+		if err != nil {
+			return nil, nil, fmt.Errorf("guard protected files: %w", err)
+		}
+	}
+
+	touchedFiles, err := r.Sandbox.ChangedFiles(ctx, r.WorkDir, st.EntryCommit)
+	if err != nil {
+		return nil, nil, fmt.Errorf("collect changed files: %w", err)
+	}
+	st.AllTouchedFiles = mergeUnique(st.AllTouchedFiles, touchedFiles)
+	return violated, touchedFiles, nil
+}
+
+func (r *GateRunner) runStageCommands(ctx context.Context, stageIdx int, stageCfg config.StageConfig) (string, bool) {
+	timeout := r.Config.Gates.Timeout()
+	var combined strings.Builder
+	passed := true
+
+	if lint := strings.TrimSpace(r.Config.Gates.LintCmd); lint != "" && stageIdx == 0 {
+		out, runErr := runShell(ctx, r.WorkDir, lint, timeout)
+		combined.WriteString(out)
+		if runErr != nil {
+			passed = false
+			combined.WriteString("\n[lint error] " + runErr.Error() + "\n")
+		}
+	}
+
+	if passed {
+		if cmdStr := strings.TrimSpace(stageCfg.Cmd); cmdStr != "" {
+			out, runErr := runShell(ctx, r.WorkDir, cmdStr, timeout)
+			combined.WriteString(out)
+			if runErr != nil {
+				passed = false
+				combined.WriteString("\n[stage error] " + runErr.Error() + "\n")
+			}
+		}
+	}
+	return combined.String(), passed
+}
+
+func (r *GateRunner) handleStagePass(ctx context.Context, sc *stageRunContext) (bool, error) {
+	stageCfg := sc.stageCfg()
+	sc.st.Status = state.StagePassed
+	sc.st.ErrorHashes = nil
+	sc.st.LastTouchedFiles = nil
+
+	if r.Sandbox != nil {
+		if err := r.Sandbox.Checkpoint(ctx, r.WorkDir, fmt.Sprintf("loop: stage %s passed", stageCfg.Name)); err != nil {
+			return false, fmt.Errorf("checkpoint stage %s: %w", stageCfg.Name, err)
+		}
+	}
+
+	if sc.explicitStage != "" && !sc.allStagesCompleted() {
+		sc.res.Decision = DecisionStagePassed
+		sc.res.ActionableAdvice = fmt.Sprintf("Stage %q passed. Run remaining pipeline stages to complete.", stageCfg.Name)
+		return false, nil
+	}
+
+	if sc.explicitStage == "" && sc.stageIdx+1 < len(sc.stages) {
+		sc.ev.CurrentStageIndex = sc.stageIdx + 1
+		sc.res.Decision = DecisionStagePassed
+		sc.res.NextStage = sc.stages[sc.stageIdx+1].Name
+		sc.res.ActionableAdvice = fmt.Sprintf("Stage %q passed. Proceed to next stage %q.", stageCfg.Name, sc.res.NextStage)
+		return false, nil
+	}
+
+	sc.ev.CurrentStageIndex = len(sc.stages)
+	sc.res.Decision = DecisionPass
+	sc.res.ActionableAdvice = "All pipeline stages passed. Report generated."
+	return true, nil
+}
+
+func (r *GateRunner) handleStageFail(ctx context.Context, sc *stageRunContext, rawOut string, touchedFiles []string) (bool, error) {
+	stageCfg := sc.stageCfg()
+	sc.res.ErrorTail = state.TailLines(rawOut, 80)
+	sc.res.ErrorHash = hashNormalized(sc.res.ErrorTail)
+	sc.res.FailureCount = countFailures(rawOut)
+	sc.st.LastErrorTail = sc.res.ErrorTail
+
+	finding := detectPatchLoop(sc.st, r.Config.CircuitBreaker, sc.res.ErrorHash, sc.res.FailureCount, touchedFiles)
+	hitMaxRounds := sc.st.Round >= r.Config.CircuitBreaker.MaxRounds
+
+	generateReport := false
+	if finding.detected || hitMaxRounds {
+		reason := finding.reason
+		if !finding.detected {
+			reason = fmt.Sprintf("MAX_ROUNDS_EXCEEDED (%d/%d)", sc.st.Round, r.Config.CircuitBreaker.MaxRounds)
+		}
+		if r.Sandbox != nil && sc.st.EntryCommit != "" {
+			if err := r.Sandbox.RollbackToCommit(ctx, r.WorkDir, sc.st.EntryCommit); err != nil {
+				return false, fmt.Errorf("rollback stage %s to %s: %w", stageCfg.Name, sc.st.EntryCommit, err)
+			}
+		}
+		sc.st.Status = state.StageRolledBack
+		sc.st.RollbackReason = reason
+		sc.res.RolledBack = true
+		sc.res.RollbackReason = reason
+
+		if stageCfg.ContinueOnFail && sc.stageIdx+1 < len(sc.stages) && sc.explicitStage == "" {
+			sc.ev.CurrentStageIndex = sc.stageIdx + 1
+			sc.res.Decision = DecisionStageRolledBack
+			sc.res.NextStage = sc.stages[sc.stageIdx+1].Name
+			sc.res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s). Recorded for human decision; continue to stage %q.", stageCfg.Name, reason, sc.res.NextStage)
+		} else {
+			if finding.detected {
+				sc.res.Decision = DecisionStopCircuitBreaker
+			} else {
+				sc.res.Decision = DecisionStopMaxRounds
+			}
+			sc.res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s). Pipeline stopped and report generated for human decision.", stageCfg.Name, reason)
+			generateReport = true
+		}
+	} else {
+		sc.res.Decision = DecisionRetry
+		sc.res.ActionableAdvice = fmt.Sprintf("Fix errors in stage %q shown in error_tail, then call verify again.", stageCfg.Name)
+	}
+
+	if sc.st.BestFailureCount < 0 || sc.res.FailureCount < sc.st.BestFailureCount {
+		sc.st.BestFailureCount = sc.res.FailureCount
+	}
+	sc.st.ErrorHashes = append(sc.st.ErrorHashes, sc.res.ErrorHash)
+	sc.st.LastTouchedFiles = touchedFiles
+	return generateReport, nil
+}
+
+func detectPatchLoop(st *state.StageState, cb config.CircuitBreakerConfig, errorHash string, failureCount int, touchedFiles []string) patchLoopFinding {
 	if cb.StopOnSameError && slices.Contains(st.ErrorHashes, errorHash) {
-		return "PATCH_LOOP_OSCILLATION (repeated error hash in stage history)"
+		return patchLoopFinding{
+			detected: true,
+			reason:   "PATCH_LOOP_OSCILLATION (repeated error hash in stage history)",
+		}
 	}
 	if cb.RollbackOnRegression && st.BestFailureCount >= 0 && failureCount > st.BestFailureCount {
-		return fmt.Sprintf("PATCH_LOOP_REGRESSION (failures increased from %d to %d)", st.BestFailureCount, failureCount)
+		return patchLoopFinding{
+			detected: true,
+			reason:   fmt.Sprintf("PATCH_LOOP_REGRESSION (failures increased from %d to %d)", st.BestFailureCount, failureCount),
+		}
 	}
 	if len(touchedFiles) > 0 && slices.Equal(st.LastTouchedFiles, touchedFiles) && st.BestFailureCount >= 0 && failureCount >= st.BestFailureCount {
-		return fmt.Sprintf("PATCH_LOOP_SAME_FILES (repeated edits to %v without reducing failures)", touchedFiles)
+		return patchLoopFinding{
+			detected: true,
+			reason:   fmt.Sprintf("PATCH_LOOP_SAME_FILES (repeated edits to %v without reducing failures)", touchedFiles),
+		}
 	}
-	return ""
+	return patchLoopFinding{}
 }
 
 func selectStage(stages []config.StageConfig, currentIdx int, explicitName string) (int, config.StageConfig, error) {
@@ -329,15 +411,6 @@ func runShell(ctx context.Context, dir, command string, timeout time.Duration) (
 		return buf.String(), fmt.Errorf("command timed out after %s: %w", timeout, runCtx.Err())
 	}
 	return buf.String(), err
-}
-
-func tailLines(s string, maxLines int) string {
-	normalized := strings.ReplaceAll(s, "\r\n", "\n")
-	lines := strings.Split(strings.TrimRight(normalized, "\n"), "\n")
-	if len(lines) <= maxLines {
-		return strings.Join(lines, "\n")
-	}
-	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }
 
 var timingRe = regexp.MustCompile(`\d+\.\d+s`)

@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/artisticbones/workflows/pkg/config"
 )
 
 // StageStatus represents the outcome of a verification stage.
@@ -53,8 +56,6 @@ type Evidence struct {
 	BaseCommit        string                 `json:"base_commit,omitempty"`
 	CurrentStageIndex int                    `json:"current_stage_index"`
 	CurrentRound      int                    `json:"current_round"`
-	BestFailureCount  int                    `json:"best_failure_count"`
-	LastErrorHash     string                 `json:"last_error_hash"`
 	Stages            map[string]*StageState `json:"stages,omitempty"`
 	History           []RoundRecord          `json:"history"`
 }
@@ -78,17 +79,30 @@ func (e *Evidence) Stage(stageName string) *StageState {
 
 // EvidencePath returns .loop/state/<task>/evidence.json under rootDir.
 func EvidencePath(rootDir, taskName string) string {
-	return filepath.Join(rootDir, ".loop", "state", taskName, "evidence.json")
+	return filepath.Join(rootDir, config.LoopDirName, "state", taskName, "evidence.json")
 }
 
 // PromptPath returns .loop/state/<task>/prompt_<round>.md under rootDir.
 func PromptPath(rootDir, taskName string, round int) string {
-	return filepath.Join(rootDir, ".loop", "state", taskName, fmt.Sprintf("prompt_%d.md", round))
+	return filepath.Join(rootDir, config.LoopDirName, "state", taskName, fmt.Sprintf("prompt_%d.md", round))
 }
 
 // ReportPath returns .loop/state/<task>/REPORT.md under rootDir.
 func ReportPath(rootDir, taskName string) string {
-	return filepath.Join(rootDir, ".loop", "state", taskName, "REPORT.md")
+	return filepath.Join(rootDir, config.LoopDirName, "state", taskName, "REPORT.md")
+}
+
+// TailLines normalizes CRLF to LF and returns at most the last maxLines lines.
+func TailLines(s string, maxLines int) string {
+	normalized := strings.ReplaceAll(strings.TrimRight(s, "\r\n"), "\r\n", "\n")
+	if strings.TrimSpace(normalized) == "" {
+		return ""
+	}
+	lines := strings.Split(normalized, "\n")
+	if len(lines) <= maxLines {
+		return strings.Join(lines, "\n")
+	}
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }
 
 // Load reads evidence for taskName or returns a fresh Evidence if none exists yet.
@@ -97,9 +111,8 @@ func Load(rootDir, taskName string) (*Evidence, error) {
 	raw, err := os.ReadFile(p)
 	if os.IsNotExist(err) {
 		return &Evidence{
-			TaskName:         taskName,
-			BestFailureCount: -1,
-			Stages:           make(map[string]*StageState),
+			TaskName: taskName,
+			Stages:   make(map[string]*StageState),
 		}, nil
 	}
 	if err != nil {
@@ -129,17 +142,4 @@ func Save(rootDir, taskName string, ev *Evidence) error {
 		return fmt.Errorf("write evidence %s: %w", p, err)
 	}
 	return nil
-}
-
-// MarkLastRolledBack flags the latest recorded round as rolled back in evidence.json.
-func MarkLastRolledBack(rootDir, taskName string) error {
-	ev, err := Load(rootDir, taskName)
-	if err != nil {
-		return err
-	}
-	if len(ev.History) == 0 {
-		return nil
-	}
-	ev.History[len(ev.History)-1].RolledBack = true
-	return Save(rootDir, taskName, ev)
 }

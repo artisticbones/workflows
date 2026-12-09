@@ -174,5 +174,5 @@ func buildWorkflowPrompt(rootDir, agentsFile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return instructions + "\n\n- 每次代码修改后调用 loop_verify(task_name) 执行脚本门禁验证；收到 RETRY 则按报错继续修复，仅在 PASS 或 STOP_* 时结束。", nil
+	return instructions + "\n\n- 每次代码修改后调用 loop_verify(task_name) 推进当前阶段门禁；收到 RETRY 则按报错继续修复，收到 STAGE_PASSED 或 STAGE_ROLLED_BACK 则继续下一阶段，仅在 PASS 或 STOP_* 时结束并可调用 loop_report(task_name) 查看交付报告。", nil
 }

@@ -53,7 +53,7 @@ type Report struct {
 
 // Generate builds the deterministic report from evidence.json, .loop/SPEC.md, and Git history,
 // and writes .loop/state/<task>/REPORT.md.
-func Generate(ctx context.Context, workDir, taskName string, cfg *config.Config, sb sandbox.Manager) (*Report, error) {
+func Generate(ctx context.Context, workDir, taskName string, cfg *config.Config, sb *sandbox.GitManager) (*Report, error) {
 	ev, err := state.Load(workDir, taskName)
 	if err != nil {
 		return nil, fmt.Errorf("load evidence for report: %w", err)
@@ -95,7 +95,7 @@ func Generate(ctx context.Context, workDir, taskName string, cfg *config.Config,
 				Stage:        sc.Name,
 				Feature:      buildFeatureLabel(specContext, st.LastErrorTail),
 				Reason:       st.RollbackReason,
-				ErrorSummary: truncateLines(st.LastErrorTail, 20),
+				ErrorSummary: state.TailLines(st.LastErrorTail, 20),
 			}
 			for _, f := range st.AllTouchedFiles {
 				if sb != nil {
@@ -206,16 +206,4 @@ func buildFeatureLabel(specTitle, errorTail string) string {
 		names = append(names, m[1])
 	}
 	return fmt.Sprintf("%s（失败用例：%s）", specTitle, strings.Join(names, ", "))
-}
-
-func truncateLines(s string, maxLines int) string {
-	normalized := strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n")
-	if normalized == "" {
-		return ""
-	}
-	lines := strings.Split(normalized, "\n")
-	if len(lines) <= maxLines {
-		return strings.Join(lines, "\n")
-	}
-	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }

@@ -16,8 +16,8 @@ import (
 	"github.com/artisticbones/workflows/pkg/state"
 )
 
-func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
-	t.Parallel()
+func initTestGitRepo(t *testing.T) (string, func(args ...string)) {
+	t.Helper()
 
 	parent := t.TempDir()
 	t.Cleanup(func() {
@@ -47,7 +47,13 @@ func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 	gitRun("init")
 	gitRun("config", "user.email", "test@example.com")
 	gitRun("config", "user.name", "Test User")
+	return repo, gitRun
+}
 
+func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTestGitRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
 
@@ -79,35 +85,7 @@ func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 func TestRun_MarksRolledBackOnRegression(t *testing.T) {
 	t.Parallel()
 
-	parent := t.TempDir()
-	t.Cleanup(func() {
-		_ = filepath.Walk(parent, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil
-			}
-			if info.IsDir() {
-				_ = os.Chmod(path, 0o755)
-			} else {
-				_ = os.Chmod(path, 0o644)
-			}
-			return nil
-		})
-	})
-
-	repo := filepath.Join(parent, "repo")
-	require.NoError(t, os.MkdirAll(repo, 0o755))
-
-	gitRun := func(args ...string) {
-		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", args...)
-		cmd.Dir = repo
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, string(out))
-	}
-	gitRun("init")
-	gitRun("config", "user.email", "test@example.com")
-	gitRun("config", "user.name", "Test User")
-
+	repo, gitRun := initTestGitRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
 

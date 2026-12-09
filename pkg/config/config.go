@@ -320,7 +320,7 @@ func InitWithOptions(rootDir string, opts InitOptions) ([]string, error) {
 		created = append(created, filepath.Join(LoopDirName, ConfigFileName))
 	}
 
-	written, err = writeFileIfNeeded(filepath.Join(loopDir, "SPEC.md"), []byte(defaultSpecTemplate), false)
+	written, err = writeFileIfNeeded(filepath.Join(loopDir, "SPEC.md"), []byte(defaultSpecTemplate), opts.Force)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +336,7 @@ func InitWithOptions(rootDir string, opts InitOptions) ([]string, error) {
 		}
 		agentsContent = raw
 	}
-	written, err = writeFileIfNeeded(filepath.Join(loopDir, "AGENTS.md"), agentsContent, opts.AgentsFile != "" && opts.Force)
+	written, err = writeFileIfNeeded(filepath.Join(loopDir, "AGENTS.md"), agentsContent, opts.Force)
 	if err != nil {
 		return nil, err
 	}
