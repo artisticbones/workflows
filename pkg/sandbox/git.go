@@ -228,6 +228,14 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 	}
 
 	if _, err := os.Stat(wtPath); err == nil {
+		// Remove looper's own untracked .loop/state directory so git worktree remove
+		// does not fail after a clean --merge while still protecting other untracked files.
+		if merge {
+			stateDir := filepath.Join(wtPath, config.LoopDirName, "state")
+			if err := os.RemoveAll(stateDir); err != nil {
+				return fmt.Errorf("remove worktree state dir %s: %w", stateDir, err)
+			}
+		}
 		args := []string{"worktree", "remove"}
 		if force {
 			args = append(args, "--force")
@@ -265,13 +273,17 @@ func matchesAny(s string, patterns []*regexp.Regexp) bool {
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return buf.String(), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(buf.String()))
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		return stdout.String(), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, msg)
 	}
-	return buf.String(), nil
+	return stdout.String(), nil
 }
 
 func copyDir(src, dst string) error {
