@@ -127,6 +127,9 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	if err != nil {
 		return nil, err
 	}
+	if err := r.Config.Gates.ValidateRequiredDocs(r.WorkDir); err != nil {
+		return nil, err
+	}
 
 	ev.CurrentRound++
 	st.Round++
@@ -207,9 +210,10 @@ func (r *GateRunner) prepareSandboxState(ctx context.Context, ev *state.Evidence
 	}
 
 	var violated []string
-	if len(r.Config.Gates.ProtectedRegex) > 0 {
+	protected := r.Config.Gates.EffectiveProtectedRegex()
+	if len(protected) > 0 {
 		var err error
-		violated, err = r.Sandbox.GuardProtected(ctx, r.WorkDir, r.Config.Gates.ProtectedRegex)
+		violated, err = r.Sandbox.GuardProtected(ctx, r.WorkDir, protected)
 		if err != nil {
 			return nil, nil, fmt.Errorf("guard protected files: %w", err)
 		}
@@ -244,10 +248,58 @@ func (r *GateRunner) runStageCommands(ctx context.Context, stageIdx int, stageCf
 			if runErr != nil {
 				passed = false
 				combined.WriteString("\n[stage error] " + runErr.Error() + "\n")
+			} else if !stageCfg.AllowEmpty && isEmptyTestRun(out) {
+				passed = false
+				combined.WriteString("\n[empty test run] stage executed 0 tests (add tests or set allow_empty: true)\n")
 			}
 		}
 	}
 	return combined.String(), passed
+}
+
+var (
+	goPkgOKRe       = regexp.MustCompile(`(?m)^ok\s+\S+`)
+	goTestPassRe    = regexp.MustCompile(`--- PASS:`)
+	rustPassedRe    = regexp.MustCompile(`test result:\s+ok\.\s+[1-9]\d*\s+passed`)
+	rustZeroRe      = regexp.MustCompile(`(?i)\brunning 0 tests\b`)
+	emptyTestMarker = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bcollected 0 items\b`),
+		regexp.MustCompile(`(?i)\bno tests ran\b`),
+		regexp.MustCompile(`(?i)\bno tests found\b`),
+		regexp.MustCompile(`(?i)\b0 passing\b`),
+	}
+)
+
+// isEmptyTestRun detects test-runner outputs that exited 0 without executing any real tests.
+func isEmptyTestRun(out string) bool {
+	if strings.TrimSpace(out) == "" {
+		return false
+	}
+	// If any Go or Rust test explicitly passed, never treat as empty.
+	if goTestPassRe.MatchString(out) || rustPassedRe.MatchString(out) {
+		return false
+	}
+	// Go multi-package output: only empty when no package actually ran tests.
+	if strings.Contains(out, "[no test files]") ||
+		strings.Contains(out, "[no tests to run]") ||
+		strings.Contains(out, "testing: warning: no tests to run") {
+		for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+			if goPkgOKRe.MatchString(line) && !strings.Contains(line, "[no tests to run]") {
+				return false
+			}
+		}
+		return true
+	}
+	// Rust cargo test runs multiple sections (unit/integration/doc-tests).
+	if rustZeroRe.MatchString(out) {
+		return true
+	}
+	for _, re := range emptyTestMarker {
+		if re.MatchString(out) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *GateRunner) handleStagePass(ctx context.Context, sc *stageRunContext) (bool, error) {

@@ -2,9 +2,12 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,15 +40,89 @@ type StageConfig struct {
 	Name           string `yaml:"name"`
 	Cmd            string `yaml:"cmd"`
 	ContinueOnFail bool   `yaml:"continue_on_fail,omitempty"`
+	AllowEmpty     bool   `yaml:"allow_empty,omitempty"`
 }
 
-// GatesConfig configures deterministic verification stages and protected file patterns.
+// GatesConfig configures deterministic verification stages, pre-loop required docs, and protected file patterns.
 type GatesConfig struct {
 	TimeoutSec     int           `yaml:"timeout_sec"`
 	LintCmd        string        `yaml:"lint_cmd"`
 	TestCmd        string        `yaml:"test_cmd,omitempty"`
 	Stages         []StageConfig `yaml:"stages,omitempty"`
 	ProtectedRegex []string      `yaml:"protected_regex"`
+	RequiredDocs   []string      `yaml:"required_docs,omitempty"`
+}
+
+// ValidateRequiredDocs verifies that every configured pre-loop document exists and is non-empty.
+func (g GatesConfig) ValidateRequiredDocs(rootDir string) error {
+	if len(g.RequiredDocs) == 0 {
+		return nil
+	}
+	var problems []string
+	for _, rel := range g.RequiredDocs {
+		trimmed := strings.TrimSpace(rel)
+		if trimmed == "" {
+			continue
+		}
+		target := trimmed
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(rootDir, filepath.FromSlash(trimmed))
+		}
+		info, err := os.Stat(target)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s (missing)", trimmed))
+			continue
+		}
+		if info.IsDir() {
+			problems = append(problems, fmt.Sprintf("%s (is a directory)", trimmed))
+			continue
+		}
+		raw, err := os.ReadFile(target)
+		if err != nil {
+			return fmt.Errorf("read required doc %s: %w", trimmed, err)
+		}
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			problems = append(problems, fmt.Sprintf("%s (empty)", trimmed))
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("pre-loop required docs not ready: %s", strings.Join(problems, ", "))
+	}
+	return nil
+}
+
+// EffectiveProtectedRegex returns protected_regex merged with exact anchors for all relative required_docs.
+func (g GatesConfig) EffectiveProtectedRegex() []string {
+	out := append([]string(nil), g.ProtectedRegex...)
+	for _, rel := range g.RequiredDocs {
+		trimmed := strings.TrimSpace(rel)
+		if trimmed == "" || filepath.IsAbs(trimmed) {
+			continue
+		}
+		norm := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(trimmed)), "./")
+		pattern := "^" + regexp.QuoteMeta(norm) + "$"
+		if !slices.Contains(out, pattern) {
+			out = append(out, pattern)
+		}
+	}
+	return out
+}
+
+// FormatRequiredDocsSection renders a read-only required docs Markdown section for agent prompts.
+func (g GatesConfig) FormatRequiredDocsSection() string {
+	if len(g.RequiredDocs) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("\n\n## 前置设计/测试文档（只读，严禁篡改）\n")
+	for _, doc := range g.RequiredDocs {
+		trimmed := strings.TrimSpace(doc)
+		if trimmed == "" {
+			continue
+		}
+		sb.WriteString("- " + trimmed + "\n")
+	}
+	return sb.String()
 }
 
 // EffectiveStages returns configured stages, falling back to a single "unit" stage from TestCmd.
@@ -347,6 +424,18 @@ func InitWithOptions(rootDir string, opts InitOptions) ([]string, error) {
 	return created, nil
 }
 
+// LoadOptional reads .loop/config.yaml if present, returning (nil, nil) when the file does not exist.
+func LoadOptional(rootDir string) (*Config, error) {
+	cfg, err := Load(rootDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return cfg, nil
+}
+
 // Load reads and parses .loop/config.yaml from rootDir without leaking Go-specific defaults.
 func Load(rootDir string) (*Config, error) {
 	cfgPath := ConfigPath(rootDir)
@@ -372,6 +461,11 @@ func baseConfig() *Config {
 		Version: "1",
 		Gates: GatesConfig{
 			TimeoutSec: 120,
+			RequiredDocs: []string{
+				LoopDirName + "/SPEC.md",
+				LoopDirName + "/DESIGN.md",
+				LoopDirName + "/TEST_PLAN.md",
+			},
 		},
 		CircuitBreaker: CircuitBreakerConfig{
 			MaxRounds:            5,

@@ -36,11 +36,14 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
+	if err := cfg.Gates.ValidateRequiredDocs(opts.RootDir); err != nil {
+		return err
+	}
 
 	sb := sandbox.NewGitManager(opts.RootDir)
 	wtPath := sb.WorktreePath(opts.TaskName)
 	if _, err := os.Stat(wtPath); os.IsNotExist(err) {
-		wtPath, err = sb.Create(ctx, opts.TaskName)
+		wtPath, err = gate.StartTask(ctx, opts.RootDir, opts.TaskName)
 		if err != nil {
 			return err
 		}
@@ -83,8 +86,8 @@ func Run(ctx context.Context, opts Options) error {
 		if err != nil {
 			return err
 		}
-		promptContent := fmt.Sprintf("# Fix Stage %s Errors (Round %d)\n\n%s\n\n%s\n\n## Error Tail\n```text\n%s\n```\n",
-			res.Stage, res.Round, instructions, res.ActionableAdvice, res.ErrorTail)
+		promptContent := fmt.Sprintf("# Fix Stage %s Errors (Round %d)\n\n%s%s\n\n%s\n\n## Error Tail\n```text\n%s\n```\n",
+			res.Stage, res.Round, instructions, cfg.Gates.FormatRequiredDocsSection(), res.ActionableAdvice, res.ErrorTail)
 		if err := os.WriteFile(promptFile, []byte(promptContent), 0o644); err != nil {
 			return fmt.Errorf("write prompt file: %w", err)
 		}

@@ -5,7 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/artisticbones/workflows/pkg/sandbox"
+	"github.com/artisticbones/workflows/pkg/gate"
 )
 
 var (
@@ -19,8 +19,7 @@ var cleanupCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		taskName := args[0]
-		sb := sandbox.NewGitManager(workingDir())
-		if err := sb.Cleanup(cmd.Context(), taskName, cleanupMerge, cleanupForce); err != nil {
+		if err := gate.CleanupTask(cmd.Context(), workingDir(), taskName, cleanupMerge, cleanupForce); err != nil {
 			return err
 		}
 		fmt.Printf("[looper cleanup] Cleaned task %s\n", taskName)
