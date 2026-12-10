@@ -24,6 +24,8 @@ type DoctorReport struct {
 	TestCmdBinary     string `json:"test_cmd_binary,omitempty"`
 	TestCmdExecutable bool   `json:"test_cmd_executable"`
 	TestCmdError      string `json:"test_cmd_error,omitempty"`
+	RequiredDocsOK    bool   `json:"required_docs_ok"`
+	RequiredDocsError string `json:"required_docs_error,omitempty"`
 }
 
 // Healthy returns true when all mandatory checks pass.
@@ -68,6 +70,11 @@ func RunDoctor(ctx context.Context, rootDir string) *DoctorReport {
 		} else {
 			rep.TestCmdExecutable = true
 		}
+	}
+	if err := cfg.Gates.ValidateRequiredDocs(rootDir); err != nil {
+		rep.RequiredDocsError = err.Error()
+	} else {
+		rep.RequiredDocsOK = true
 	}
 	return rep
 }

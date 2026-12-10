@@ -28,10 +28,11 @@
         ┌─────────────────────────────────┬───────────────────────────────┘
         ▼                                 ▼
   [代码层硬约束]                     [会话层软约束]
-  • 受保护文件回滚 (SPEC/测试)       • 不要向用户提问，自主决策
-  • 多阶段门禁 (unit→mock→smoke→e2e) • 沿用代码本身风格
-  • 循环打补丁检测 & 整阶段撤销      • 最小改动，不增无谓抽象
-  • 确定性无建议交付报告 (REPORT.md) • 只关心分配到的任务 (+ 用户 AGENTS.md)
+  • 前置文档准入 (required_docs)     • 不要向用户提问，自主决策
+  • 受保护文件回滚 (文档/测试)       • 沿用代码本身风格
+  • 多阶段门禁 & 防空跑检测          • 最小改动，不增无谓抽象
+  • 循环打补丁检测 & 整阶段撤销      • 只关心分配到的任务 (+ 用户 AGENTS.md)
+  • 合入终审卡口 (cleanup --merge)   • 确定性无建议交付报告 (REPORT.md)
 ```
 
 ---
@@ -44,10 +45,15 @@
 gates:
   timeout_sec: 120
   lint_cmd: "go vet ./..."
+  required_docs:
+    - ".loop/SPEC.md"
+    - ".loop/DESIGN.md"
+    - ".loop/TEST_PLAN.md"
   stages:
     - name: unit
       cmd: "go test -v -count=1 ./..."
       continue_on_fail: false
+      # allow_empty: false  # 默认开启防空跑检测，拦截 [no test files] 等假绿输出
     - name: mock
       cmd: "go test -v -tags=mock -count=1 ./..."
       continue_on_fail: true

@@ -50,12 +50,19 @@ func initTestGitRepo(t *testing.T) (string, func(args ...string)) {
 	return repo, gitRun
 }
 
+func seedRequiredDocs(t *testing.T, repo string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".loop", "DESIGN.md"), []byte("# Design\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".loop", "TEST_PLAN.md"), []byte("# Test Plan\n"), 0o644))
+}
+
 func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 	t.Parallel()
 
 	repo, gitRun := initTestGitRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
+	seedRequiredDocs(t, repo)
 
 	cfg := config.DefaultConfig()
 	cfg.Gates.LintCmd = ""
@@ -88,6 +95,7 @@ func TestRun_MarksRolledBackOnRegression(t *testing.T) {
 	repo, gitRun := initTestGitRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
+	seedRequiredDocs(t, repo)
 
 	// Script increases failure count on round 2 when marker.txt exists, triggering regression rollback.
 	cfg := config.DefaultConfig()
@@ -128,4 +136,22 @@ func TestRun_MarksRolledBackOnRegression(t *testing.T) {
 	require.True(t, ev.History[1].RolledBack)
 	require.FileExists(t, state.ReportPath(wtPath, "regress-task"))
 	require.NoError(t, sb.Cleanup(context.Background(), "regress-task", false, true))
+}
+
+func TestRun_BlocksWhenRequiredDocsMissing(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTestGitRepo(t)
+	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init without design and test plan")
+
+	err = Run(context.Background(), Options{
+		RootDir:  repo,
+		TaskName: "blocked-task",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), ".loop/DESIGN.md (missing)")
+	require.Contains(t, err.Error(), ".loop/TEST_PLAN.md (missing)")
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/artisticbones/workflows/pkg/gate"
 	"github.com/artisticbones/workflows/pkg/sandbox"
 )
 
@@ -14,8 +15,7 @@ var startCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		taskName := args[0]
-		sb := sandbox.NewGitManager(workingDir())
-		wtPath, err := sb.Create(cmd.Context(), taskName)
+		wtPath, err := gate.StartTask(cmd.Context(), workingDir(), taskName)
 		if err != nil {
 			return err
 		}

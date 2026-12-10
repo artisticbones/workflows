@@ -118,3 +118,47 @@ func TestConfig_LoadMinimalNonGoDoesNotLeakGoDefaults(t *testing.T) {
 	require.Empty(t, cfg.Gates.LintCmd)
 	require.NotContains(t, cfg.Gates.ProtectedRegex, `_test\.go$`)
 }
+
+func TestGatesConfig_ValidateRequiredDocsAndEffectiveProtectedRegex(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "docs"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "docs", "design.md"), []byte("# Design\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "docs", "empty.md"), []byte("   \n\t "), 0o644))
+
+	tests := []struct {
+		name        string
+		docs        []string
+		wantErrText string
+	}{
+		{name: "empty required_docs list passes", docs: nil},
+		{name: "existing non-empty doc passes", docs: []string{"docs/design.md"}},
+		{name: "missing doc fails", docs: []string{"docs/missing.md"}, wantErrText: "docs/missing.md (missing)"},
+		{name: "empty doc fails", docs: []string{"docs/empty.md"}, wantErrText: "docs/empty.md (empty)"},
+		{name: "directory path fails", docs: []string{"docs"}, wantErrText: "docs (is a directory)"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := GatesConfig{RequiredDocs: tt.docs}
+			err := g.ValidateRequiredDocs(dir)
+			if tt.wantErrText != "" {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tt.wantErrText)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+
+	g := GatesConfig{
+		ProtectedRegex: []string{`_test\.go$`},
+		RequiredDocs:   []string{".loop/DESIGN.md", "docs/test-plan.md"},
+	}
+	protected := g.EffectiveProtectedRegex()
+	require.Contains(t, protected, `_test\.go$`)
+	require.Contains(t, protected, `^\.loop/DESIGN\.md$`)
+	require.Contains(t, protected, `^docs/test-plan\.md$`)
+}

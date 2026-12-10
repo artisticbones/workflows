@@ -35,6 +35,11 @@ var doctorCmd = &cobra.Command{
 
 			if rep.ConfigOK {
 				fmt.Printf("[PASS] config loaded (max_rounds=%d, test_cmd=%q)\n", rep.MaxRounds, rep.TestCmd)
+				if rep.RequiredDocsOK {
+					fmt.Println("[PASS] pre-loop required_docs ready")
+				} else if rep.RequiredDocsError != "" {
+					fmt.Printf("[WARN] %s\n", rep.RequiredDocsError)
+				}
 			} else {
 				fmt.Printf("[FAIL] config: %s\n", rep.ConfigError)
 			}
