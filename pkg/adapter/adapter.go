@@ -15,6 +15,11 @@ import (
 	"github.com/artisticbones/workflows/pkg/config"
 )
 
+const (
+	promptPlaceholder     = "{{PROMPT}}"
+	promptFilePlaceholder = "{{PROMPT_FILE}}"
+)
+
 // Runner invokes a headless external Agent CLI with a prompt file.
 type Runner struct {
 	Config *config.Config
@@ -55,9 +60,13 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 	}
 
 	args := make([]string, 0, len(tpl))
+	hasPlaceholder := false
 	for _, part := range tpl {
-		replaced := strings.ReplaceAll(part, "{{PROMPT}}", promptText)
-		replaced = strings.ReplaceAll(replaced, "{{PROMPT_FILE}}", absPromptFile)
+		if strings.Contains(part, promptPlaceholder) || strings.Contains(part, promptFilePlaceholder) {
+			hasPlaceholder = true
+		}
+		replaced := strings.ReplaceAll(part, promptPlaceholder, promptText)
+		replaced = strings.ReplaceAll(replaced, promptFilePlaceholder, absPromptFile)
 		args = append(args, replaced)
 	}
 
@@ -68,6 +77,9 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 	cmd := exec.CommandContext(runCtx, args[0], args[1:]...)
 	cmd.Dir = workDir
 	cmd.WaitDelay = 500 * time.Millisecond
+	if !hasPlaceholder {
+		cmd.Stdin = bytes.NewReader(promptBytes)
+	}
 
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
