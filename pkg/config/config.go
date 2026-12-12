@@ -477,17 +477,18 @@ func baseConfig() *Config {
 }
 
 func defaultAgentsConfig() AgentsConfig {
+	const stdinInstruction = "Follow the instructions provided on stdin."
 	return AgentsConfig{
 		Default: "claude",
 		Commands: map[string][]string{
-			"claude": {"claude", "-p", "{{PROMPT}}", "--permission-mode", "acceptEdits"},
-			"gemini": {"gemini", "-p", "{{PROMPT}}", "-y"},
-			"codex":  {"codex", "exec", "{{PROMPT}}", "--full-auto"},
+			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "acceptEdits"},
+			"gemini": {"gemini", "-p", stdinInstruction, "-y"},
+			"codex":  {"codex", "exec", "-", "--full-auto"},
 		},
 		AuditCommands: map[string][]string{
-			"claude": {"claude", "-p", "{{PROMPT}}", "--permission-mode", "plan", "--tools", ""},
-			"gemini": {"gemini", "-p", "{{PROMPT}}", "--approval-mode", "plan"},
-			"codex":  {"codex", "exec", "{{PROMPT}}", "--sandbox", "read-only", "--skip-git-repo-check"},
+			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "plan", "--tools", ""},
+			"gemini": {"gemini", "-p", stdinInstruction, "--approval-mode", "plan"},
+			"codex":  {"codex", "exec", "-", "--sandbox", "read-only", "--skip-git-repo-check"},
 		},
 	}
 }
