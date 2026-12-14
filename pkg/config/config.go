@@ -483,7 +483,7 @@ func defaultAgentsConfig() AgentsConfig {
 		Commands: map[string][]string{
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "acceptEdits"},
 			"gemini": {"gemini", "-p", stdinInstruction, "-y"},
-			"codex":  {"codex", "exec", "-", "--full-auto"},
+			"codex":  {"codex", "exec", "--sandbox", "workspace-write", "-"},
 		},
 		AuditCommands: map[string][]string{
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "plan", "--tools", ""},
