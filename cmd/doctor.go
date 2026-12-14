@@ -33,8 +33,10 @@ var doctorCmd = &cobra.Command{
 				fmt.Println("[WARN] current directory is not a git repository (worktree & guard disabled)")
 			}
 
+			fmt.Println()
 			if rep.ConfigOK {
 				fmt.Printf("[PASS] config loaded (max_rounds=%d, test_cmd=%q)\n", rep.MaxRounds, rep.TestCmd)
+				fmt.Println()
 				if rep.RequiredDocsOK {
 					fmt.Println("[PASS] pre-loop required_docs ready")
 				} else if rep.RequiredDocsError != "" {
@@ -45,6 +47,7 @@ var doctorCmd = &cobra.Command{
 			}
 
 			if rep.TestCmdBinary != "" {
+				fmt.Println()
 				if rep.TestCmdExecutable {
 					fmt.Printf("[PASS] test_cmd executable %q found\n", rep.TestCmdBinary)
 				} else {

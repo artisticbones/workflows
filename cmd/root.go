@@ -15,6 +15,10 @@ var targetDir string
 var rootCmd = &cobra.Command{
 	Use:   "looper",
 	Short: "CLI + MCP dual-mode deterministic closed-loop execution engine",
+	PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+		// Flag parsing and positional argument checks have already succeeded.
+		cmd.SilenceUsage = true
+	},
 }
 
 func init() {
@@ -24,7 +28,6 @@ func init() {
 // Execute runs the root Cobra command.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
