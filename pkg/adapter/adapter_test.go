@@ -35,7 +35,8 @@ func TestRunner_StdinAndPlaceholderPromptDelivery(t *testing.T) {
 	require.NoError(t, os.WriteFile(smallPromptFile, []byte("hello-inline"), 0o644))
 
 	cfg := config.DefaultConfig()
-	cfg.Gates.TimeoutSec = 10
+	cfg.Gates.TimeoutSec = 1
+	cfg.Agents.TimeoutSec = 10
 	cfg.Agents.Commands["stdin-agent"] = readStdinCmd
 	cfg.Agents.Commands["inline-agent"] = echoPromptCmd
 	cfg.Agents.Commands["file-agent"] = echoPromptFileCmd
@@ -98,4 +99,26 @@ func TestRunner_StdinAndPlaceholderPromptDelivery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunner_UsesAgentsTimeoutIndependentOfGatesTimeout(t *testing.T) {
+	t.Parallel()
+
+	sleepCmd := []string{"sh", "-c", "sleep 3"}
+	if runtime.GOOS == "windows" {
+		sleepCmd = []string{"cmd", "/C", "for /L %i in (1,1,50000000) do @rem"}
+	}
+
+	dir := t.TempDir()
+	promptFile := filepath.Join(dir, "prompt.md")
+	require.NoError(t, os.WriteFile(promptFile, []byte("prompt"), 0o644))
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.TimeoutSec = 60
+	cfg.Agents.TimeoutSec = 1
+	cfg.Agents.Commands["slow"] = sleepCmd
+
+	_, err := NewRunner(cfg).Execute(context.Background(), "slow", dir, promptFile)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "timed out after 1s")
 }

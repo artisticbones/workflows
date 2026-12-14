@@ -50,12 +50,22 @@ type StageState struct {
 	LastErrorTail    string      `json:"last_error_tail,omitempty"`
 }
 
+// ResumeState records an interrupted agent execution so a subsequent run can resume without burning a verify round.
+type ResumeState struct {
+	Agent      string `json:"agent"`
+	Stage      string `json:"stage"`
+	Round      int    `json:"round"`
+	PromptFile string `json:"prompt_file"`
+	Reason     string `json:"reason"`
+}
+
 // Evidence stores cross-round and multi-stage verification state for a task.
 type Evidence struct {
 	TaskName          string                 `json:"task_name"`
 	BaseCommit        string                 `json:"base_commit,omitempty"`
 	CurrentStageIndex int                    `json:"current_stage_index"`
 	CurrentRound      int                    `json:"current_round"`
+	PendingResume     *ResumeState           `json:"pending_resume,omitempty"`
 	Stages            map[string]*StageState `json:"stages,omitempty"`
 	History           []RoundRecord          `json:"history"`
 }
