@@ -177,6 +177,7 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		RolledBack:    res.RolledBack,
 	})
 
+	ev.PendingResume = nil
 	if err := state.Save(r.WorkDir, taskName, ev); err != nil {
 		return nil, fmt.Errorf("save state: %w", err)
 	}

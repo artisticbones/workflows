@@ -37,6 +37,8 @@ func TestConfig_InitDefaultAndLoad(t *testing.T) {
 			cfg, err := Load(dir)
 			require.NoError(t, err)
 			require.Equal(t, 5, cfg.CircuitBreaker.MaxRounds)
+			require.Equal(t, 120, cfg.Gates.TimeoutSec)
+			require.Equal(t, 600, cfg.Agents.TimeoutSec)
 			require.NotEmpty(t, cfg.Gates.ProtectedRegex)
 			for _, name := range []string{"claude", "gemini", "codex"} {
 				require.Contains(t, cfg.Agents.Commands, name)

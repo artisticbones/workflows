@@ -70,7 +70,7 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 		args = append(args, replaced)
 	}
 
-	timeout := r.Config.Gates.Timeout()
+	timeout := r.Config.Agents.Timeout()
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

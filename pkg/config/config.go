@@ -19,6 +19,8 @@ const (
 	LoopDirName = ".loop"
 	// ConfigFileName is the configuration filename inside LoopDirName.
 	ConfigFileName = "config.yaml"
+	// defaultAgentTimeoutSec is the default per-invocation timeout for external Agent CLIs.
+	defaultAgentTimeoutSec = 600
 	// SessionGuidelines is the shared soft behavioral instruction injected into agent sessions.
 	SessionGuidelines = `- 不要向用户提问，遇到歧义直接按现有代码上下文自主决策。
 - 每个任务的实施都要沿用代码本身风格。
@@ -154,8 +156,17 @@ type CircuitBreakerConfig struct {
 // AgentsConfig configures headless CLI adapters for outer-loop execution and read-only audits.
 type AgentsConfig struct {
 	Default       string              `yaml:"default"`
+	TimeoutSec    int                 `yaml:"timeout_sec,omitempty"`
 	Commands      map[string][]string `yaml:"commands"`
 	AuditCommands map[string][]string `yaml:"audit_commands,omitempty"`
+}
+
+// Timeout returns the configured agent execution timeout duration, defaulting to 600s (10 minutes).
+func (a AgentsConfig) Timeout() time.Duration {
+	if a.TimeoutSec <= 0 {
+		return defaultAgentTimeoutSec * time.Second
+	}
+	return time.Duration(a.TimeoutSec) * time.Second
 }
 
 // InitOptions configures how looper init generates .loop/ files.
@@ -453,6 +464,9 @@ func Load(rootDir string) (*Config, error) {
 	if cfg.CircuitBreaker.MaxRounds <= 0 {
 		cfg.CircuitBreaker.MaxRounds = 5
 	}
+	if cfg.Agents.TimeoutSec <= 0 {
+		cfg.Agents.TimeoutSec = defaultAgentTimeoutSec
+	}
 	return cfg, nil
 }
 
@@ -479,7 +493,8 @@ func baseConfig() *Config {
 func defaultAgentsConfig() AgentsConfig {
 	const stdinInstruction = "Follow the instructions provided on stdin."
 	return AgentsConfig{
-		Default: "claude",
+		Default:    "claude",
+		TimeoutSec: defaultAgentTimeoutSec,
 		Commands: map[string][]string{
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "acceptEdits"},
 			"gemini": {"gemini", "-p", stdinInstruction, "-y"},

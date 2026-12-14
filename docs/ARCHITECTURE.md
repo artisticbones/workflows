@@ -134,7 +134,8 @@ flowchart TD
 #### 7. `pkg/loop` — 无人值守外循环引擎
 - **文件**：`pkg/loop/engine.go`
 - **核心职责**：
-  - 串联 `sandbox.Create` → `gate.Verify` → 生成本轮独立提示词 `prompt_<round>.md`（注入 `SessionGuidelines`、用户 `AGENTS.md`、错误尾行与受保护告警）→ `adapter.Execute` → 直到 `PASS` 或 `STOP_*` 退出。
+  - 串联 `sandbox.Create` → `gate.Verify` → 生成本轮独立提示词 `prompt_<round>.md`（注入 `SessionGuidelines`、用户 `AGENTS.md`、错误尾行与受保护告警）→ `adapter.Execute`（使用独立超时 `agents.timeout_sec`）→ 直到 `PASS` 或 `STOP_*` 退出。
+  - 当 Agent 超时或执行出错时，立即暂停外循环、保留 worktree 现场并在 `evidence.json` 记录 `pending_resume`；再次执行 `looper run <task>` 时跳过前置 `Verify`，直接续跑未完成轮次，避免误算失败轮次或误触发熔断回滚。
   - 全程使用 `github.com/go-kit/log` 输出结构化日志。
 
 #### 8. `pkg/audit` — 只读语义对冲审查
