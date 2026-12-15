@@ -144,3 +144,68 @@ func TestGitManager_WorktreeLifecycle(t *testing.T) {
 		})
 	}
 }
+
+func TestWorktreeLocations(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"default", "legacy", "absolute", "nested"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			repo := initTempGitRepo(t)
+			mgr := NewGitManager(repo)
+			want := filepath.Join(repo, ".loop", "worktrees", "a")
+			switch mode {
+			case "legacy":
+				mgr.WorktreeDir = ".."
+				want = filepath.Join(filepath.Dir(repo), "wt-a")
+			case "absolute":
+				mgr.WorktreeDir = filepath.Join(filepath.Dir(repo), "external tasks")
+				want = filepath.Join(mgr.WorktreeDir, "a")
+			case "nested":
+				mgr.WorktreeDir = ".loop/custom"
+				want = filepath.Join(repo, ".loop", "custom", "a")
+			}
+			ctx := t.Context()
+			dir, err := mgr.Create(ctx, "a")
+			require.NoError(t, err)
+			require.Equal(t, want, dir)
+			require.NoDirExists(t, filepath.Join(dir, ".loop", "worktrees"))
+			require.NoDirExists(t, filepath.Join(dir, ".loop", "custom", "a"))
+			status, err := runGit(ctx, repo, "status", "--porcelain")
+			require.NoError(t, err)
+			require.Empty(t, status)
+			mgr.WorktreeDir = "changed"
+			found, err := mgr.FindWorktree(ctx, "a")
+			require.NoError(t, err)
+			// Git may expand the Windows short path used by t.TempDir.
+			createdInfo, err := os.Stat(dir)
+			require.NoError(t, err)
+			foundInfo, err := os.Stat(found)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(createdInfo, foundInfo), "created %q, found %q", dir, found)
+			require.NoError(t, mgr.Cleanup(ctx, "a", false, true))
+			require.NoDirExists(t, dir)
+		})
+	}
+}
+
+func TestWorktreeIsolation(t *testing.T) {
+	t.Parallel()
+	repo := initTempGitRepo(t)
+	mgr := NewGitManager(repo)
+	ctx := t.Context()
+	for _, task := range []string{"", "..", "../outside", "a/../../escape", "a/../b"} {
+		_, err := mgr.Create(ctx, task)
+		require.Error(t, err)
+	}
+	other := NewGitManager(initTempGitRepo(t))
+	other.WorktreeDir = filepath.Dir(repo)
+	dir, err := other.Create(ctx, "wt-same")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(filepath.Dir(repo), "wt-same"), dir)
+	found, err := mgr.FindWorktree(ctx, "same")
+	require.NoError(t, err)
+	require.Empty(t, found)
+	require.Error(t, mgr.Cleanup(ctx, "same", false, true))
+	require.DirExists(t, dir)
+	require.NoError(t, other.Cleanup(ctx, "wt-same", false, true))
+}

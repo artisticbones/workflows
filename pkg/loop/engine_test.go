@@ -12,6 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/gate"
 	"github.com/artisticbones/workflows/pkg/sandbox"
 	"github.com/artisticbones/workflows/pkg/state"
 )
@@ -65,6 +66,7 @@ func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 	seedRequiredDocs(t, repo)
 
 	cfg := config.DefaultConfig()
+	cfg.Sandbox.WorktreeDir = "local tasks"
 	cfg.Gates.LintCmd = ""
 	cfg.Gates.Stages = nil
 	if runtime.GOOS == "windows" {
@@ -85,8 +87,11 @@ func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	sb := sandbox.NewGitManager(repo)
-	require.NoError(t, sb.Cleanup(context.Background(), "green-task", false, true))
+	dir := filepath.Join(repo, "local tasks", "green-task")
+	require.FileExists(t, state.ReportPath(dir, "green-task"))
+	require.NoError(t, gate.CheckMergeReady(repo, "green-task"))
+	require.NoError(t, gate.CleanupTask(t.Context(), repo, "green-task", true, false))
+	require.NoDirExists(t, dir)
 }
 
 func TestRun_MarksRolledBackOnRegression(t *testing.T) {
@@ -195,7 +200,7 @@ func TestRun_PausesOnAgentTimeoutAndResumesWithoutBurningRound(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "paused:")
 	require.Contains(t, err.Error(), "timed out")
-	require.Contains(t, err.Error(), "wt-timeout-resume-task")
+	require.Contains(t, err.Error(), filepath.Join("worktrees", "timeout-resume-task"))
 
 	sb := sandbox.NewGitManager(repo)
 	wtPath := sb.WorktreePath("timeout-resume-task")

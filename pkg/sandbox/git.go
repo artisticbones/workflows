@@ -18,7 +18,8 @@ import (
 
 // GitManager manages Git Worktree sandboxes and protected-file anti-cheat rollbacks using git CLI commands.
 type GitManager struct {
-	RootDir string
+	RootDir     string
+	WorktreeDir string
 }
 
 // NewGitManager creates a GitManager anchored at rootDir.
@@ -26,23 +27,20 @@ func NewGitManager(rootDir string) *GitManager {
 	return &GitManager{RootDir: rootDir}
 }
 
-// WorktreePath returns the sibling worktree path ../wt-<task>.
-func (m *GitManager) WorktreePath(taskName string) string {
-	root := m.RootDir
-	if abs, err := filepath.Abs(root); err == nil {
-		root = abs
-	}
-	return filepath.Join(filepath.Dir(root), "wt-"+taskName)
-}
-
 // BranchName returns loop/<task>.
 func BranchName(taskName string) string {
 	return "loop/" + taskName
 }
 
-// Create initializes a git worktree at ../wt-<task> on branch loop/<task> and syncs .loop/.
+// Create initializes a git worktree in the configured directory on branch loop/<task> and syncs .loop/.
 func (m *GitManager) Create(ctx context.Context, taskName string) (string, error) {
+	if err := ValidateTaskName(taskName); err != nil {
+		return "", err
+	}
 	wtPath := m.WorktreePath(taskName)
+	if err := m.preparePath(ctx, wtPath); err != nil {
+		return "", err
+	}
 	branch := BranchName(taskName)
 
 	if _, err := runGit(ctx, m.RootDir, "worktree", "add", "-b", branch, wtPath, "HEAD"); err != nil {
@@ -218,33 +216,34 @@ func (m *GitManager) GuardProtected(ctx context.Context, worktreePath string, pa
 
 // Cleanup optionally merges loop/<task> into the current branch, removes the worktree, and deletes the branch.
 func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force bool) error {
-	wtPath := m.WorktreePath(taskName)
+	wtPath, err := m.FindWorktree(ctx, taskName)
+	if err != nil {
+		return err
+	}
+	if wtPath == "" {
+		return fmt.Errorf("no registered worktree for %s", BranchName(taskName))
+	}
 	branch := BranchName(taskName)
 
 	if merge {
 		if _, err := runGit(ctx, m.RootDir, "merge", "--no-ff", branch, "-m", "Merge "+branch); err != nil {
 			return fmt.Errorf("merge branch %s: %w", branch, err)
 		}
+
+		stateDir := filepath.Join(wtPath, config.LoopDirName, "state")
+		if err := os.RemoveAll(stateDir); err != nil {
+			return fmt.Errorf("remove worktree state dir %s: %w", stateDir, err)
+		}
+	}
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, wtPath)
+	if _, err := runGit(ctx, m.RootDir, args...); err != nil {
+		return fmt.Errorf("remove worktree: %w", err)
 	}
 
-	if _, err := os.Stat(wtPath); err == nil {
-		if merge {
-			stateDir := filepath.Join(wtPath, config.LoopDirName, "state")
-			if err := os.RemoveAll(stateDir); err != nil {
-				return fmt.Errorf("remove worktree state dir %s: %w", stateDir, err)
-			}
-		}
-		args := []string{"worktree", "remove"}
-		if force {
-			args = append(args, "--force")
-		}
-		args = append(args, wtPath)
-		if _, err := runGit(ctx, m.RootDir, args...); err != nil {
-			return fmt.Errorf("remove worktree: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat worktree %s: %w", wtPath, err)
-	}
 	if _, err := runGit(ctx, m.RootDir, "worktree", "prune"); err != nil {
 		return fmt.Errorf("prune worktree: %w", err)
 	}
@@ -293,8 +292,16 @@ func copyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		if info.IsDir() && rel == "state" {
-			return filepath.SkipDir
+		if info.IsDir() {
+			if rel == "state" || rel == "worktrees" {
+				return filepath.SkipDir
+			}
+			// Custom worktrees may also live below .loop, including older locations.
+			if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+				return filepath.SkipDir
+			} else if !os.IsNotExist(err) {
+				return err
+			}
 		}
 		target := filepath.Join(dst, rel)
 		if info.IsDir() {
