@@ -8,7 +8,7 @@
 
 `looper` 是面向多语言项目的 **CLI + MCP 双模式闭环执行引擎**，核心目标是在 AI 编码阶段防止偷改测试、上下文腐烂、提示词对冲、死循环打补丁与主工作区污染。
 
-架构遵循两条核心边界：
+架构遵循三条核心边界：
 
 1. **硬约束下沉到代码层**：前置文档准入校验（`required_docs`）、防作弊文件回滚、多阶段门禁验证与防空跑检测、3 信号循环打补丁检测、阶段入口回滚、Worktree 隔离、只读 `audit` 命令表与合入终审卡口（`cleanup --merge`）全部由 Go 代码强制执行，不依赖大模型自觉遵守。
 2. **软约束通过会话指令注入**：零打断、沿用代码风格、最小改动、专注当前任务等行为规范通过共享常量 `config.SessionGuidelines` 与用户自定义 `AGENTS.md` 注入会话。
@@ -60,7 +60,7 @@ flowchart TD
 | 文件 | 命令 | 职责 |
 | :--- | :--- | :--- |
 | `cmd/looper/main.go` | `looper` | 二进制入口，确保 `go install .../cmd/looper@latest` 产出 `looper` |
-| `cmd/root.go` | 全局根命令 | 注册 `-C` / `--dir <target>` 工作目录参数与公共 JSON 输出工具 |
+| `cmd/root.go` | 全局根命令 | 注册目录参数和公共 JSON 输出。Cobra 统一报告错误，参数解析及位置参数校验通过后由 `PersistentPreRun` 关闭运行错误的 Usage 输出 |
 | `cmd/init.go` | `looper init` | 多语言探测并初始化 `.loop/config.yaml`、`SPEC.md`、`AGENTS.md` |
 | `cmd/doctor.go` | `looper doctor` | 检查 Git、仓库状态、配置合法性及测试命令可执行性 |
 | `cmd/audit.go` | `looper audit` | 汇总提示词与配置资产，调用只读 Agent CLI 审查规则对冲 |
@@ -79,7 +79,7 @@ flowchart TD
 - **文件**：`pkg/config/config.go`
 - **核心职责**：
   - 定义 `.loop/config.yaml` 结构（`GatesConfig`、`StageConfig`、`CircuitBreakerConfig`、`AgentsConfig`）。
-  - 内置 `go`、`node`、`python`、`rust`、`generic` 多语言预设（含默认 4 阶段 `unit` / `mock` / `smoke` / `e2e` 与 `protected_regex`），支持 `DetectLanguage` 自动探测。
+  - 内置 `go`、`node`、`python`、`rust`、`generic` 多语言预设。前四种预设配置四阶段，`generic` 使用 `test_cmd: make test` 回退到单阶段 `unit`，支持 `DetectLanguage` 自动探测。
   - 提供 `InitWithOptions` 幂等初始化（`--force` 统一覆写 3 个文件）。
   - 维护 `SessionGuidelines` 与 `BuildSessionInstructions`，自动发现并拼装目标仓库的 `AGENTS.md` / `.loop/AGENTS.md` / `agent.md`。
   - 显式分离两套外部 Agent CLI 命令表：`agents.commands`（可写外循环）与 `agents.audit_commands`（只读审查，默认内置 `claude`、`gemini`、`codex`）。
@@ -89,6 +89,7 @@ flowchart TD
 - **核心职责**：
   - 读写 `.loop/state/<task>/evidence.json`，持久化任务基线 `BaseCommit`、当前阶段索引 `CurrentStageIndex`、各阶段状态 `StageState`（`EntryCommit`、`Round`、`BestFailureCount`、`ErrorHashes`、`LastTouchedFiles`、`AllTouchedFiles`、`RollbackReason`、`LastErrorTail`）及完整轮次记录 `History`。
   - 统一管理 `.loop/state/<task>/` 下 `evidence.json`、`prompt_<round>.md`、`REPORT.md` 路径。
+  - `Evidence.PendingResume`（JSON 键 `pending_resume`）保存中断调用的 `agent`、`stage`、`round`、`prompt_file` 和 `reason`。`current_round` 是全任务累计验证轮数，`stages` 独立记录每阶段轮数。
   - 提供跨包共享的 `TailLines` 日志尾行截取工具。
 
 #### 3. `pkg/sandbox` — Git Worktree 隔离与防作弊
@@ -128,13 +129,14 @@ flowchart TD
 #### 6. `pkg/adapter` — 外部无头 Agent CLI 适配器
 - **文件**：`pkg/adapter/adapter.go`
 - **核心职责**：
-  - 展开 `{{PROMPT}}` 与 `{{PROMPT_FILE}}` 占位符，带超时在指定 `workDir` 中调用外部 Agent CLI。
+  - 模板包含 `{{PROMPT}}` 时展开提示正文，`{{PROMPT_FILE}}` 展开提示文件绝对路径。没有占位符时通过 stdin 传入正文，避免长提示超过 Windows 命令行长度限制。默认可写 Codex 命令为 `codex exec --sandbox workspace-write -`。
+  - 修复与审查共用 `agents.timeout_sec`（每次调用默认 600 秒），各条门禁命令使用 `gates.timeout_sec`（默认 120 秒）。
   - 提供 `Execute`（读取 `agents.commands`）与 `ExecuteAudit`（读取 `agents.audit_commands`）两个显式入口，缺失配置时精确提示对应配置键。
 
 #### 7. `pkg/loop` — 无人值守外循环引擎
 - **文件**：`pkg/loop/engine.go`
 - **核心职责**：
-  - 串联 `sandbox.Create` → `gate.Verify` → 生成本轮独立提示词 `prompt_<round>.md`（注入 `SessionGuidelines`、用户 `AGENTS.md`、错误尾行与受保护告警）→ `adapter.Execute`（使用独立超时 `agents.timeout_sec`）→ 直到 `PASS` 或 `STOP_*` 退出。
+  - 串联 `gate.StartTask`（已有 worktree 时复用） → `gate.Verify` → 生成本轮独立提示词 `prompt_<round>.md`（注入 `SessionGuidelines`、用户 `AGENTS.md`、错误尾行与受保护告警）→ `adapter.Execute`（使用独立超时 `agents.timeout_sec`）→ 直到 `PASS` 或 `STOP_*` 退出。
   - 当 Agent 超时或执行出错时，立即暂停外循环、保留 worktree 现场并在 `evidence.json` 记录 `pending_resume`；再次执行 `looper run <task>` 时跳过前置 `Verify`，直接续跑未完成轮次，避免误算失败轮次或误触发熔断回滚。
   - 全程使用 `github.com/go-kit/log` 输出结构化日志。
 
@@ -159,7 +161,9 @@ flowchart TD
 ```mermaid
 flowchart LR
     Start["looper verify"] --> Guard["GuardProtected<br/>还原违规测试/SPEC修改"]
-    Guard --> Run["执行当前阶段<br/>(首阶段含 lint_cmd)"]
+    Guard --> Docs{"前置文档存在且非空？"}
+    Docs -->|否| Abort["返回错误，不增加轮次"]
+    Docs -->|是| Run["执行当前阶段<br/>(首阶段含 lint_cmd)"]
     Run --> PassCheck{"通过?"}
     PassCheck -- "是" --> Ckpt["Git Checkpoint<br/>(排除 .loop/state)"]
     Ckpt --> More{"还有未完成阶段?"}
@@ -169,12 +173,38 @@ flowchart LR
     PassCheck -- "否" --> LoopCheck{"命中循环打补丁<br/>或 max_rounds?"}
     LoopCheck -- "否" --> Retry["RETRY<br/>继续修复当前阶段"]
     LoopCheck -- "是" --> RB["RollbackToCommit<br/>回滚至 EntryCommit"]
-    RB --> Cont{"continue_on_fail<br/>且有下一阶段?"}
+    RB --> Cont{"continue_on_fail<br/>按序运行且有下一阶段?"}
     Cont -- "是" --> SRB["STAGE_ROLLED_BACK<br/>记录并推进下一阶段"]
     Cont -- "否" --> Stop["STOP_CIRCUIT_BREAKER /<br/>STOP_MAX_ROUNDS<br/>生成 REPORT.md"]
 ```
 
-### 4.2 只读提示词对冲审查流（`looper audit`）
+### 4.2 外循环与中断恢复（`looper run`）
+
+```mermaid
+flowchart TD
+    Start["加载主目录配置并校验文档"] --> WT["创建或复用任务 worktree"]
+    WT --> Pending{"存在 pending_resume？"}
+    Pending -->|是| Resume["读取原提示，添加恢复说明"]
+    Pending -->|否| Verify["验证当前阶段并记录轮次"]
+    Resume --> Agent["调用外部 Agent"]
+    Verify --> Decision{"验证决策"}
+    Decision -->|RETRY| Prompt["写入本轮提示文件"]
+    Prompt --> Agent
+    Agent --> Success{"Agent 执行成功？"}
+    Success -->|否| Pause["保存 pending_resume，保留工作区并退出"]
+    Pause -.同名任务重新运行.-> Start
+    Success -->|是| Clear["清除已有的恢复标记"]
+    Clear --> Verify
+    Decision -->|STAGE_PASSED 或 STAGE_ROLLED_BACK| Verify
+    Decision -->|PASS| Ready["生成报告，等待人工合入"]
+    Decision -->|STOP_*| Stop["生成报告，停止任务"]
+```
+
+恢复时优先采用显式 `--agent`，其次使用中断记录中的 Agent，最后回退到配置默认值。恢复依赖原工作区与提示文件，缺失提示会直接报错。Agent 再次失败时更新中断原因，期间不增加验证轮次。
+
+`verify` 和 MCP 的 `loop_verify` 直接调用门禁引擎。完成一轮验证并写入证据时会清除 `pending_resume`。查看进度应读取证据文件，恢复任务应执行同名 `run`。
+
+### 4.3 只读提示词对冲审查流（`looper audit`）
 
 1. `collect.go` 校验目标目录存在，收集 `<looper:session-guidelines>`、各类 `AGENTS.md`、`.loop/SPEC.md`、`.loop/config.yaml`、项目级 `SKILL.md`（以及可选 `--include-global-skills` / `--skills` / `--agents`），去重并对仓库外路径脱敏。
 2. `audit.go` 将审查提示词写入空工作目录**之外**的临时文件，并在严格空的临时目录中通过 `adapter.ExecuteAudit` 执行 `agents.audit_commands` 中配置的只读 CLI。
@@ -184,16 +214,26 @@ flowchart LR
 
 ## 5. 目标仓库运行期数据布局
 
-`looper` 不在自身仓库产生中间状态，所有配置与运行产物均落在目标项目的 `.loop/` 目录中：
+以下为执行 `looper run feat-order` 后的目录示例。主目录提供配置，任务工作区保存分支代码及运行记录。
 
 ```text
-<target-repo>/
-└── .loop/
-    ├── config.yaml                 # 阶段门禁、受保护正则、熔断阈值、commands / audit_commands
-    ├── SPEC.md                     # 任务规格书（受防作弊保护）
-    ├── AGENTS.md                   # 项目级 Agent 规范
-    └── state/<task>/               # 运行期中间产物（Checkpoint 与回滚自动排除）
-        ├── evidence.json           # 多阶段/跨轮次确定性状态与历史证据
-        ├── prompt_<round>.md       # 外循环每轮生成的独立上下文提示词
-        └── REPORT.md               # 确定性无建议交付与人工决策报告
+projects/
+├── target-repo/
+│   └── .loop/
+│       ├── config.yaml
+│       ├── SPEC.md
+│       ├── AGENTS.md
+│       ├── DESIGN.md                # 默认要求，用户准备
+│       └── TEST_PLAN.md             # 默认要求，用户准备
+└── wt-feat-order/                   # 分支 loop/feat-order
+    └── .loop/
+        └── state/feat-order/
+            ├── evidence.json        # 阶段、历史与可选的 pending_resume
+            ├── prompt_1.md          # 需要修复时写入，按阶段内轮次命名
+            └── REPORT.md            # 终态生成或手动运行 report
 ```
+
+- `StartTask` 从 HEAD 创建任务分支，复制主目录的 `.loop/`（排除状态目录），并同步自定义相对路径前置文档。快照可能包含主目录尚未提交的配置改动。
+- `verify` 和 `report` 在有 HEAD 的 Git 仓库中优先使用同名任务工作区，否则使用项目目录。无 Git 或无 HEAD 时跳过 Git 保护、提交和实际回滚。
+- `CheckMergeReady` 要求每个配置阶段为 `passed`，或同时满足 `continue_on_fail: true` 和 `rolled_back`，并要求报告文件存在。
+- `cleanup --merge` 执行 `git merge --no-ff` 合入当前分支。合并失败时保留现场。合并成功后删除任务工作区的 `.loop/state/`，移除 worktree 并清理任务分支。需长期保存的运行证据应在清理前归档。

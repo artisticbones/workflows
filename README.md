@@ -6,13 +6,13 @@
 
 *Write Code. Pass Every Stage. Ship with Confidence.*
 
-[![Go](https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&logo=go)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.25.5%2B-00ADD8?style=flat-square&logo=go)](https://go.dev/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20Server-6E56CF?style=flat-square)](https://modelcontextprotocol.io/)
 [![Agents](https://img.shields.io/badge/BYOA-Claude%20%7C%20Codex%20%7C%20Gemini%20%7C%20Cursor-10B981?style=flat-square)](#supported-agents)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
 **一个跨平台 Go 单二进制工具（CLI + stdio MCP 双模式）。**  
-在 coding 完成后自动驱动 **单元测试 → Mock 测试 → 冒烟测试 → 端到端测试（E2E）** 多阶段过关与自修复；一旦触发**循环打补丁**自动整阶段撤销，并在结束时生成**确定性、无建议方案的交付与人工决策报告（`REPORT.md`）**。
+`looper run` 在独立 Git 工作区中运行项目的验证命令。验证失败后，它把错误交给编码 Agent 修复，再次验证。重复失败可触发阶段回滚，Agent 执行中断时可保留现场并恢复。
 
 [核心思想](#核心思想硬约束与软约束分层) • [多阶段流水线](#多阶段过关与循环打补丁撤销) • [交付报告](#确定性无建议交付报告looper-report) • [快速开始](#快速开始) • [双模式运行](#双模式运行cli--mcp) • [对冲审查](#提示词与命令对冲审查looper-audit)
 
@@ -39,9 +39,11 @@
 
 ## 多阶段过关与循环打补丁撤销
 
-`.loop/config.yaml` 默认按目标项目语言（Go / Node / Python / Rust / Generic）生成有序 `stages`：
+Go、Node、Python 和 Rust 预设生成 `unit`、`mock`、`smoke`、`e2e` 四个阶段。`generic` 预设使用 `make test`，只运行 `unit`。显式配置 `gates.stages` 时按列表执行，列表为空时回退到 `gates.test_cmd`。以下为 Go 配置节选。
 
 ```yaml
+agents:
+  timeout_sec: 600
 gates:
   timeout_sec: 120
   lint_cmd: "go vet ./..."
@@ -66,12 +68,12 @@ gates:
 ```
 
 - **阶段入口快照**：进入每个阶段前记录 `EntryCommit`，阶段通过自动 `Checkpoint` 并推进下一阶段。
-- **独立轮次配额**：每个阶段独立享有 `max_rounds`（默认 5 轮）自修复机会，持久化在 `.loop/state/<task>/evidence.json`。
+- **独立轮次配额**：每个阶段独立享有 `max_rounds`（默认 5 轮，计入首次验证）验证额度，持久化在 `.loop/state/<task>/evidence.json`。
 - **循环打补丁检测（命中任一条即整阶段撤销回 `EntryCommit`）**：
   1. `PATCH_LOOP_OSCILLATION`：报错 Hash 在本阶段历史中重复出现（覆盖 `A → A` 与 `A → B → A` 震荡）；
   2. `PATCH_LOOP_REGRESSION`：失败用例数不降反升（退化）；
   3. `PATCH_LOOP_SAME_FILES`：连续两轮改动完全相同的这批文件但失败数未下降。
-- **高完成度推进**：若被撤销阶段配置了 `continue_on_fail: true`，则撤销该阶段补丁、记入人工决策清单并继续推进后续阶段；否则中止流水线并生成最终报告。
+- **高完成度推进**：按默认顺序验证且还有下一阶段时，若被撤销阶段配置了 `continue_on_fail: true`，则撤销该阶段补丁、记入人工决策清单并继续推进后续阶段；否则中止流水线并生成最终报告。
 
 ---
 
@@ -98,27 +100,54 @@ gates:
 
 ## 快速开始
 
+使用 Go 1.25.5 或更高版本安装。以下命令在目标项目根目录执行。也可以给命令加上 `--dir <项目根目录>` 或 `-C <项目根目录>`。
+
 ```bash
-# 安装（产物名称为 looper）
 go install github.com/artisticbones/workflows/cmd/looper@latest
-
-# 在目标项目中初始化（自动探测 go/node/python/rust，支持自定义 AGENTS.md）
-looper init --dir /path/to/your-project --lang auto --agents ./my-agent.md
-
-# 环境与配置自检（支持 --json）
-looper doctor --dir /path/to/your-project --json
-
-# 审查 AGENTS.md / SKILL.md / SPEC.md 与 config.yaml 是否存在规则对冲
-looper audit --dir /path/to/your-project
-
-# 按序推进当前阶段（或指定 --stage）
-looper verify --dir /path/to/your-project --task feat-order --json
-
-# 查看/导出交付报告
-looper report --dir /path/to/your-project --task feat-order
+looper init --lang auto
 ```
 
----
+1. 填写初始化生成的 `.loop/SPEC.md`。默认还需自行准备非空的 `.loop/DESIGN.md` 和 `.loop/TEST_PLAN.md`。已有文档可直接复用，修改 `.loop/config.yaml` 中的 `gates.required_docs`，相对路径从项目根目录解析。
+2. 检查测试命令与语言预设。空项目自动检测可能选中 `generic`，使用 `make test` 时需提供对应的 Makefile 目标。
+3. 使用 `run` 或 `start` 前确保 Git 仓库已有提交。建议先提交已确认的配置和文档，避免后续合入时与本地修改重叠。
+
+例如，根目录已有两份文档时，可在现有 `gates` 下设置：
+
+```yaml
+gates:
+  required_docs:
+    - spec.md
+    - test_plan.md
+```
+
+`init` 默认保留已有文件。可用 `--agents ./my-agent.md` 指定模板。**`init --force` 会覆盖 .loop 下的 config.yaml、SPEC.md 和 AGENTS.md**，升级单个配置项时直接编辑对应字段即可。
+
+```bash
+looper doctor --json
+looper run feat-order --agent codex
+looper report --task feat-order
+git diff HEAD...loop/feat-order
+# 审阅报告和代码后，在目标分支执行
+looper cleanup feat-order --merge
+```
+
+### 命令速查
+
+| 命令 | 作用与影响 |
+| --- | --- |
+| `init` | 初始化项目配置、规格和 Agent 指引 |
+| `doctor` | 检查 Git、配置、前置文档与测试程序。缺文档或不在 Git 仓库中只告警，仍需查看 JSON 各字段 |
+| `audit` | 调用审查 Agent 检查规则冲突，`--prompt-only` 仅生成提示 |
+| `start <task>` | 从当前 HEAD 创建任务分支和隔离工作区 |
+| `verify --task <task>` | 验证当前阶段一次，可用 `--stage` 指定阶段。更新状态，可能还原受保护文件、提交检查点或回滚 |
+| `run <task>` | 创建或复用工作区，自动验证、调用 Agent 修复，或恢复暂停的任务 |
+| `report --task <task>` | 生成或刷新交付报告 |
+| `cleanup <task> --merge` | 检查合入条件，合并到当前分支并清理工作区和任务分支 |
+| `mcp` | 启动 stdio 服务，供客户端调用工具 |
+
+**单独执行 verify 时请先确认工作目录。** 若已有对应 worktree，Looper 优先使用它。否则会在项目目录直接验证，在有 HEAD 的 Git 仓库中，检查点可能包含当前工作区的其他修改。需要隔离时先运行 `looper start feat-order`。
+
+`verify` 对 `PASS`、`STAGE_PASSED` 和 `STAGE_ROLLED_BACK` 返回退出码 0。遇到 `RETRY`、停止决策或运行错误时返回 1。使用 `--json` 时从 stdout 读取结果，错误信息写入 stderr。运行时错误省略用法提示。
 
 ## 双模式运行（CLI + MCP）
 
@@ -149,9 +178,39 @@ looper cleanup feat-order --dir /path/to/target-project --merge
 
 ---
 
+### 超时与恢复
+
+`gates.timeout_sec` 限制每条 lint 或测试命令，默认 120 秒。`agents.timeout_sec` 限制每次外部 Agent 调用（含审查），默认 600 秒。旧配置缺少该项时也使用 600 秒。长任务可单独调大后者。
+
+`run` 中 Agent 超时或执行失败时，Looper 以非零状态退出，保留工作区并记录 `pending_resume`。排除故障后，在原项目目录用相同任务名重新运行：
+
+```bash
+looper run feat-order --agent codex
+```
+
+Looper 先让 Agent 读取原提示并继续处理现有修改，成功后才进入下一轮验证。**暂停期间请勿用 verify 查看进度**，它会实际执行验证并清除待恢复标记。
+
+旧项目若仍使用 `--full-auto`，可将 `agents.commands.codex` 更新为 `["codex", "exec", "--sandbox", "workspace-write", "-"]`。此命令从标准输入读取提示。
+
+### 交付与排错
+
+`run` 的产物位于项目同级的 `wt-<task>`。以下文件均相对于该目录下的 `.loop/state/<task>/`。合并清理会删除任务工作区和运行记录，需要留档时请先复制。
+
+| 现象 | 检查位置与处理 |
+| --- | --- |
+| 配置路径出现 `.loop/.loop` | 将 `--dir` 指向项目根目录 |
+| `required_docs` 缺失 | 核对相对路径、文件名和内容，空白文件也无法通过 |
+| `No rule to make target 'test'` | 检查 Makefile 的 `test` 目标或调整实际运行的阶段命令 |
+| `RETRY` 或熔断 | 查 `evidence.json` 的 `history`、阶段的 `last_error_tail` 和 `rollback_reason` |
+| Agent 暂停 | 查终端错误、`pending_resume.reason` 与 `prompt_file` 指向的修复指令 |
+| `PASS` 后主目录未出现代码 | 在任务工作区查看 `REPORT.md` 和代码差异，确认后执行合并 |
+| Git 拒绝覆盖本地文件 | 在主目录运行 `git status` 和 `git diff`，妥善保存同路径改动后重试合入 |
+
+合入要求报告存在，且每个阶段已通过或属于允许失败并已回滚的阶段。请检查报告中的人工决策项。
+
 ## 提示词与命令对冲审查（`looper audit`）
 
-在黑盒执行前，汇总目标项目的 `SessionGuidelines`、`AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml`，在**独立空临时目录**中调用指定 Agent CLI 做**只读语义对冲审查**（彻底杜绝误改目标项目代码，且无需维护脆弱的硬编码正则）：
+在黑盒执行前，汇总目标项目的 `SessionGuidelines`、`AGENTS.md`、`SKILL.md`、`SPEC.md` 与 `.loop/config.yaml`，在**独立空临时目录**中调用指定 Agent CLI 做**只读语义对冲审查**。实际权限取决于 `agents.audit_commands` 和外部工具的配置：
 
 ```bash
 # 调用默认（或指定）Agent CLI 做只读语义审查，存在 HIGH 冲突返回非 0
@@ -183,7 +242,7 @@ looper audit --dir /path/to/your-project --prompt-only
 │   ├── loop/           # 外循环无人值守编排引擎 (go-kit/log 结构化日志)
 │   ├── audit/          # 提示词与命令对冲审查引擎
 │   └── mcp/            # stdio MCP Server
-├── docs/               # SPEC.md 与 TEST_PLAN.md
+├── docs/               # ARCHITECTURE.md（架构与执行流程）
 ├── AGENTS.md           # 本仓库开发与测试规范
 └── Makefile            # vet / test / test-integration / test-fuzz
 ```

@@ -40,6 +40,6 @@ var initCmd = &cobra.Command{
 func init() {
 	initCmd.Flags().StringVar(&initLang, "lang", "auto", "Language preset (auto, go, node, python, rust, generic)")
 	initCmd.Flags().StringVar(&initAgentsFile, "agents", "", "Path to custom AGENTS.md / agent.md template")
-	initCmd.Flags().BoolVar(&initForce, "force", false, "Overwrite existing config.yaml (and AGENTS.md if --agents is set)")
+	initCmd.Flags().BoolVar(&initForce, "force", false, "Overwrite config.yaml, SPEC.md, and AGENTS.md in .loop/")
 	rootCmd.AddCommand(initCmd)
 }
