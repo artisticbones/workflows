@@ -3,15 +3,26 @@ package gate
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/state"
 )
+
+func seedRequiredDocs(t *testing.T, dir string) {
+	t.Helper()
+	loopDir := filepath.Join(dir, config.LoopDirName)
+	require.NoError(t, os.MkdirAll(loopDir, 0o755))
+	for _, name := range []string{"SPEC.md", "DESIGN.md", "TEST_PLAN.md"} {
+		require.NoError(t, os.WriteFile(filepath.Join(loopDir, name), []byte("# "+name+"\ncontent\n"), 0o644))
+	}
+}
 
 func okCmd() string {
 	if runtime.GOOS == "windows" {
@@ -93,6 +104,7 @@ func TestGateRunner_Verify(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
+			seedRequiredDocs(t, dir)
 			cfg := config.DefaultConfig()
 			cfg.Gates.LintCmd = ""
 			cfg.Gates.Stages = nil
@@ -149,6 +161,7 @@ func TestGateRunner_MultiStagePipelineAndPatchLoopContinue(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
+	seedRequiredDocs(t, dir)
 	cfg := config.DefaultConfig()
 	cfg.Gates.LintCmd = ""
 	cfg.CircuitBreaker.MaxRounds = 4
@@ -195,4 +208,119 @@ func TestGateRunner_MultiStagePipelineAndPatchLoopContinue(t *testing.T) {
 	require.Contains(t, reportText, "66%")
 	require.Contains(t, reportText, "`mock`")
 	require.Contains(t, reportText, "不输出任何建议方案")
+}
+
+func TestIsEmptyTestRun(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{name: "blank shell output is not flagged", out: "", want: false},
+		{name: "go all packages no test files", out: "?   \tpkg/a\t[no test files]\n?   \tpkg/b\t[no test files]\n", want: true},
+		{name: "go all packages no tests to run", out: "testing: warning: no tests to run\nPASS\nok  \tpkg/a\t0.1s [no tests to run]\n", want: true},
+		{name: "go verbose warning no tests to run without brackets", out: "testing: warning: no tests to run\nPASS\n", want: true},
+		{name: "go mixed packages with real pass is not empty", out: "?   \tpkg/a\t[no test files]\n=== RUN TestFoo\n--- PASS: TestFoo (0.00s)\nPASS\nok  \tpkg/b\t0.2s\n", want: false},
+		{name: "go passing test printing 0 passing is not empty", out: "=== RUN TestFoo\n0 passing\n--- PASS: TestFoo (0.00s)\nPASS\n", want: false},
+		{name: "pytest collected 0 items", out: "collected 0 items\nno tests ran in 0.01s\n", want: true},
+		{name: "rust running 0 tests", out: "running 0 tests\ntest result: ok. 0 passed; 0 failed;\n", want: true},
+		{name: "rust unit tests pass with 0 doc-tests is not empty", out: "running 2 tests\ntest result: ok. 2 passed; 0 failed;\nDoc-tests foo\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed;\n", want: false},
+		{name: "jest no tests found", out: "No tests found, exiting with code 0\n", want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, isEmptyTestRun(tt.out))
+		})
+	}
+}
+
+func TestGateRunner_EmptyTestRunGuardAndAllowEmpty(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	seedRequiredDocs(t, dir)
+
+	emptyCmd := "echo ?   pkg/a [no test files]"
+	if runtime.GOOS != "windows" {
+		emptyCmd = "printf '?   pkg/a [no test files]\\n'"
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = []config.StageConfig{
+		{Name: "smoke", Cmd: emptyCmd, AllowEmpty: false},
+	}
+
+	res, err := NewGateRunner(dir, cfg, nil).Verify(context.Background(), "empty-guard")
+	require.NoError(t, err)
+	require.False(t, res.Passed)
+	require.Equal(t, DecisionRetry, res.Decision)
+	require.Contains(t, res.ErrorTail, "[empty test run]")
+
+	cfg.Gates.Stages[0].AllowEmpty = true
+	res2, err := NewGateRunner(dir, cfg, nil).Verify(context.Background(), "empty-allowed")
+	require.NoError(t, err)
+	require.True(t, res2.Passed)
+	require.Equal(t, DecisionPass, res2.Decision)
+}
+
+func TestCheckMergeReady(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	seedRequiredDocs(t, dir)
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = []config.StageConfig{
+		{Name: "unit", Cmd: okCmd(), ContinueOnFail: false},
+		{Name: "mock", Cmd: okCmd(), ContinueOnFail: true},
+		{Name: "e2e", Cmd: okCmd(), ContinueOnFail: false},
+	}
+	raw, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(dir), raw, 0o644))
+
+	// Initially all stages pending -> merge blocked.
+	err = CheckMergeReady(dir, "merge-task")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unit=pending")
+
+	// Partial progress (only unit passed) -> merge still blocked.
+	ev := &state.Evidence{
+		TaskName: "merge-task",
+		Stages: map[string]*state.StageState{
+			"unit": {Name: "unit", Status: state.StagePassed},
+			"mock": {Name: "mock", Status: state.StageRolledBack},
+			"e2e":  {Name: "e2e", Status: state.StagePending},
+		},
+	}
+	require.NoError(t, state.Save(dir, "merge-task", ev))
+	err = CheckMergeReady(dir, "merge-task")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "e2e=pending")
+
+	// Blocking stages passed + non-blocking stage rolled_back, but REPORT.md missing -> merge blocked.
+	ev.Stages["e2e"].Status = state.StagePassed
+	require.NoError(t, state.Save(dir, "merge-task", ev))
+	err = CheckMergeReady(dir, "merge-task")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "delivery report not generated")
+
+	// REPORT.md exists -> merge ready!
+	require.NoError(t, os.WriteFile(state.ReportPath(dir, "merge-task"), []byte("# Report\n"), 0o644))
+	require.NoError(t, CheckMergeReady(dir, "merge-task"))
+}
+
+func TestRunDoctor_MissingConfigDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	rep := RunDoctor(context.Background(), t.TempDir())
+	require.False(t, rep.ConfigOK)
+	require.NotEmpty(t, rep.ConfigError)
+	require.False(t, rep.RequiredDocsOK)
 }

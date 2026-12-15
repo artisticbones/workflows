@@ -10,7 +10,7 @@
 
 架构遵循两条核心边界：
 
-1. **硬约束下沉到代码层**：防作弊文件回滚、多阶段门禁验证、3 信号循环打补丁检测、阶段入口回滚、Worktree 隔离与只读 `audit` 命令表全部由 Go 代码强制执行，不依赖大模型自觉遵守。
+1. **硬约束下沉到代码层**：前置文档准入校验（`required_docs`）、防作弊文件回滚、多阶段门禁验证与防空跑检测、3 信号循环打补丁检测、阶段入口回滚、Worktree 隔离、只读 `audit` 命令表与合入终审卡口（`cleanup --merge`）全部由 Go 代码强制执行，不依赖大模型自觉遵守。
 2. **软约束通过会话指令注入**：零打断、沿用代码风格、最小改动、专注当前任务等行为规范通过共享常量 `config.SessionGuidelines` 与用户自定义 `AGENTS.md` 注入会话。
 3. **目标目录隔离**：所有子命令支持 `-C` / `--dir <target>`，严格作用于目标项目仓库，不与 `looper` 自身仓库耦合。
 
@@ -107,7 +107,9 @@ flowchart TD
   - `pkg/gate/doctor.go`：环境与配置诊断 `RunDoctor` / `DoctorReport`
   - `pkg/gate/proc_unix.go` / `pkg/gate/proc_windows.go`：跨平台进程组超时与整棵进程树终止
 - **核心职责**：
-  - 按序推进 `gates.stages`（未配置时回退单阶段 `test_cmd`），首阶段先跑 `lint_cmd`，跨平台带超时运行阶段命令。
+  - 按序推进 `gates.stages`（未配置时回退单阶段 `test_cmd`），入口强校验 `gates.required_docs` 存在且非空，并将 `required_docs` 自动并入 `EffectiveProtectedRegex()` 防篡改保护。
+  - 首阶段先跑 `lint_cmd`，跨平台带超时运行阶段命令；默认启用防空跑检测（`isEmptyTestRun`），拦截 `[no test files]` / `collected 0 items` / `running 0 tests` 等假绿输出（可按阶段配 `allow_empty: true` 豁免）。
+  - 提供 `StartTask`（`start` / `run` / MCP `loop_start` 准入校验、Worktree 创建与自定义 `required_docs` 同步）与 `CleanupTask` / `CheckMergeReady`（`cleanup --merge` 合入终审：校验所有阶段已完成且 `REPORT.md` 已生成）。
   - **3 信号循环打补丁检测（`detectPatchLoop`）**：
     1. `PATCH_LOOP_OSCILLATION`：错误尾行归一化哈希在当前阶段历史中重复出现；
     2. `PATCH_LOOP_REGRESSION`：失败用例数较阶段历史最优值增加；
@@ -132,7 +134,8 @@ flowchart TD
 #### 7. `pkg/loop` — 无人值守外循环引擎
 - **文件**：`pkg/loop/engine.go`
 - **核心职责**：
-  - 串联 `sandbox.Create` → `gate.Verify` → 生成本轮独立提示词 `prompt_<round>.md`（注入 `SessionGuidelines`、用户 `AGENTS.md`、错误尾行与受保护告警）→ `adapter.Execute` → 直到 `PASS` 或 `STOP_*` 退出。
+  - 串联 `sandbox.Create` → `gate.Verify` → 生成本轮独立提示词 `prompt_<round>.md`（注入 `SessionGuidelines`、用户 `AGENTS.md`、错误尾行与受保护告警）→ `adapter.Execute`（使用独立超时 `agents.timeout_sec`）→ 直到 `PASS` 或 `STOP_*` 退出。
+  - 当 Agent 超时或执行出错时，立即暂停外循环、保留 worktree 现场并在 `evidence.json` 记录 `pending_resume`；再次执行 `looper run <task>` 时跳过前置 `Verify`，直接续跑未完成轮次，避免误算失败轮次或误触发熔断回滚。
   - 全程使用 `github.com/go-kit/log` 输出结构化日志。
 
 #### 8. `pkg/audit` — 只读语义对冲审查

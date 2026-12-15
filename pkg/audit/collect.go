@@ -57,11 +57,22 @@ func collectDocs(rootDir string, opts Options) ([]doc, error) {
 		filePaths = append(filePaths, p)
 	}
 
-	for _, rel := range []string{
+	fixedPaths := []string{
 		filepath.Join(config.LoopDirName, "SPEC.md"),
 		filepath.Join(config.LoopDirName, config.ConfigFileName),
-	} {
-		p := filepath.Join(absRoot, rel)
+	}
+	cfg, cfgErr := config.LoadOptional(absRoot)
+	if cfgErr != nil {
+		return nil, fmt.Errorf("load config for audit docs: %w", cfgErr)
+	}
+	if cfg != nil {
+		fixedPaths = append(fixedPaths, cfg.Gates.RequiredDocs...)
+	}
+	for _, rel := range fixedPaths {
+		if strings.TrimSpace(rel) == "" {
+			continue
+		}
+		p := resolveRelative(absRoot, rel)
 		if info, statErr := os.Stat(p); statErr == nil && !info.IsDir() {
 			filePaths = append(filePaths, p)
 		} else if statErr != nil && !os.IsNotExist(statErr) {

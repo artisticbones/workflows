@@ -228,8 +228,6 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 	}
 
 	if _, err := os.Stat(wtPath); err == nil {
-		// Remove looper's own untracked .loop/state directory so git worktree remove
-		// does not fail after a clean --merge while still protecting other untracked files.
 		if merge {
 			stateDir := filepath.Join(wtPath, config.LoopDirName, "state")
 			if err := os.RemoveAll(stateDir); err != nil {

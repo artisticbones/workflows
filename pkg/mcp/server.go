@@ -94,8 +94,7 @@ func NewServer(rootDir string) *ServerInfo {
 		if taskName == "" {
 			return mcplib.NewToolResultError("task_name is required"), nil
 		}
-		sb := sandbox.NewGitManager(rootDir)
-		wtPath, err := sb.Create(ctx, taskName)
+		wtPath, err := gate.StartTask(ctx, rootDir, taskName)
 		if err != nil {
 			return mcplib.NewToolResultError(fmt.Sprintf("start sandbox: %v", err)), nil
 		}
@@ -121,8 +120,7 @@ func NewServer(rootDir string) *ServerInfo {
 		}
 		merge := req.GetBool("merge", false)
 		force := req.GetBool("force", false)
-		sb := sandbox.NewGitManager(rootDir)
-		if err := sb.Cleanup(ctx, taskName, merge, force); err != nil {
+		if err := gate.CleanupTask(ctx, rootDir, taskName, merge, force); err != nil {
 			return mcplib.NewToolResultError(fmt.Sprintf("cleanup failed: %v", err)), nil
 		}
 		return jsonToolResult(map[string]string{"cleaned": taskName}), nil
@@ -174,5 +172,15 @@ func buildWorkflowPrompt(rootDir, agentsFile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return instructions + "\n\n- 每次代码修改后调用 loop_verify(task_name) 推进当前阶段门禁；收到 RETRY 则按报错继续修复，收到 STAGE_PASSED 或 STAGE_ROLLED_BACK 则继续下一阶段，仅在 PASS 或 STOP_* 时结束并可调用 loop_report(task_name) 查看交付报告。", nil
+	var sb strings.Builder
+	sb.WriteString(instructions)
+	cfg, cfgErr := config.LoadOptional(rootDir)
+	if cfgErr != nil {
+		return "", fmt.Errorf("load config for workflow prompt: %w", cfgErr)
+	}
+	if cfg != nil {
+		sb.WriteString(cfg.Gates.FormatRequiredDocsSection())
+	}
+	sb.WriteString("\n\n- 每次代码修改后调用 loop_verify(task_name) 推进当前阶段门禁；收到 RETRY 则按报错继续修复，收到 STAGE_PASSED 或 STAGE_ROLLED_BACK 则继续下一阶段，仅在 PASS 或 STOP_* 时结束并可调用 loop_report(task_name) 查看交付报告。")
+	return sb.String(), nil
 }

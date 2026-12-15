@@ -50,12 +50,19 @@ func initTestGitRepo(t *testing.T) (string, func(args ...string)) {
 	return repo, gitRun
 }
 
+func seedRequiredDocs(t *testing.T, repo string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".loop", "DESIGN.md"), []byte("# Design\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".loop", "TEST_PLAN.md"), []byte("# Test Plan\n"), 0o644))
+}
+
 func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 	t.Parallel()
 
 	repo, gitRun := initTestGitRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
+	seedRequiredDocs(t, repo)
 
 	cfg := config.DefaultConfig()
 	cfg.Gates.LintCmd = ""
@@ -88,6 +95,7 @@ func TestRun_MarksRolledBackOnRegression(t *testing.T) {
 	repo, gitRun := initTestGitRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
+	seedRequiredDocs(t, repo)
 
 	// Script increases failure count on round 2 when marker.txt exists, triggering regression rollback.
 	cfg := config.DefaultConfig()
@@ -128,4 +136,95 @@ func TestRun_MarksRolledBackOnRegression(t *testing.T) {
 	require.True(t, ev.History[1].RolledBack)
 	require.FileExists(t, state.ReportPath(wtPath, "regress-task"))
 	require.NoError(t, sb.Cleanup(context.Background(), "regress-task", false, true))
+}
+
+func TestRun_BlocksWhenRequiredDocsMissing(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTestGitRepo(t)
+	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init without design and test plan")
+
+	err = Run(context.Background(), Options{
+		RootDir:  repo,
+		TaskName: "blocked-task",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), ".loop/DESIGN.md (missing)")
+	require.Contains(t, err.Error(), ".loop/TEST_PLAN.md (missing)")
+}
+
+func TestRun_PausesOnAgentTimeoutAndResumesWithoutBurningRound(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTestGitRepo(t)
+	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+	seedRequiredDocs(t, repo)
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = nil
+	cfg.Gates.TimeoutSec = 30
+	cfg.Agents.TimeoutSec = 1
+	cfg.CircuitBreaker.MaxRounds = 3
+	if runtime.GOOS == "windows" {
+		cfg.Gates.TestCmd = "if exist fixed.txt (exit /b 0) else (echo FAILED & exit /b 1)"
+		cfg.Agents.Commands["slow"] = []string{"cmd", "/C", "echo partial > partial.txt & for /L %i in (1,1,50000000) do @rem"}
+		cfg.Agents.Commands["fast"] = []string{"cmd", "/C", "echo done > fixed.txt"}
+	} else {
+		cfg.Gates.TestCmd = "if [ -f fixed.txt ]; then exit 0; else echo FAILED; exit 1; fi"
+		cfg.Agents.Commands["slow"] = []string{"sh", "-c", "echo partial > partial.txt && sleep 5"}
+		cfg.Agents.Commands["fast"] = []string{"sh", "-c", "echo done > fixed.txt"}
+	}
+	raw, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
+
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	// First run: round 1 verify fails, slow agent times out -> must pause immediately, preserve partial.txt, and NOT run round 2 verify.
+	err = Run(context.Background(), Options{
+		RootDir:   repo,
+		TaskName:  "timeout-resume-task",
+		AgentName: "slow",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "paused:")
+	require.Contains(t, err.Error(), "timed out")
+	require.Contains(t, err.Error(), "wt-timeout-resume-task")
+
+	sb := sandbox.NewGitManager(repo)
+	wtPath := sb.WorktreePath("timeout-resume-task")
+	require.FileExists(t, filepath.Join(wtPath, "partial.txt"))
+
+	ev, err := state.Load(wtPath, "timeout-resume-task")
+	require.NoError(t, err)
+	require.Len(t, ev.History, 1, "agent timeout must not trigger a second verify round")
+	require.NotNil(t, ev.PendingResume)
+	require.Equal(t, "unit", ev.PendingResume.Stage)
+	require.Equal(t, 1, ev.PendingResume.Round)
+
+	// Resume with fast agent: skips verify on entry, finishes fix, clears PendingResume, then verifies PASS on round 2.
+	cfg.Agents.TimeoutSec = 10
+	raw, err = yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
+
+	err = Run(context.Background(), Options{
+		RootDir:   repo,
+		TaskName:  "timeout-resume-task",
+		AgentName: "fast",
+	})
+	require.NoError(t, err)
+
+	evAfter, err := state.Load(wtPath, "timeout-resume-task")
+	require.NoError(t, err)
+	require.Nil(t, evAfter.PendingResume)
+	require.Len(t, evAfter.History, 2, "resume must not burn an extra verify round")
+	require.Equal(t, "PASS", evAfter.History[1].Decision)
+	require.NoError(t, sb.Cleanup(context.Background(), "timeout-resume-task", false, true))
 }
