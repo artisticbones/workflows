@@ -176,7 +176,12 @@ func TestWorktreeLocations(t *testing.T) {
 			mgr.WorktreeDir = "changed"
 			found, err := mgr.FindWorktree(ctx, "a")
 			require.NoError(t, err)
-			require.Equal(t, dir, found)
+			// Git may expand the Windows short path used by t.TempDir.
+			createdInfo, err := os.Stat(dir)
+			require.NoError(t, err)
+			foundInfo, err := os.Stat(found)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(createdInfo, foundInfo), "created %q, found %q", dir, found)
 			require.NoError(t, mgr.Cleanup(ctx, "a", false, true))
 			require.NoDirExists(t, dir)
 		})
