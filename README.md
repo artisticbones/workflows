@@ -153,6 +153,19 @@ looper cleanup feat-order --merge
 
 ### 模式 A：作为 MCP Server 接入日常对话（推荐）
 
+Codex 多项目配置（~/.codex/config.toml）
+
+```toml
+[mcp_servers.looper]
+command = "looper"
+args = ["mcp"]
+```
+
+所有工具和 loop_workflow 都可传 project_dir（项目根目录绝对路径）。例如调用 loop_start 时传入 `{"project_dir":"D:/Projects/hello-web","task_name":"hello-service"}`。在返回的 worktree_path 修改代码，后续调用继续传入原项目目录。省略路径时需客户端支持 Roots 并且只返回一个本地目录，否则请显式指定。旧配置若依赖进程当前目录，请加 `--dir .`。
+
+固定单项目可使用以下配置，服务启动后无法通过参数切换仓库。
+
+
 ```json
 {
   "mcpServers": {
