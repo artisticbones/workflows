@@ -3,10 +3,14 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,4 +65,74 @@ func TestBuildWorkflowPrompt_LoadsUserAgentsMD(t *testing.T) {
 
 	_, err = buildWorkflowPrompt(dir, filepath.Join(dir, "missing.md"))
 	require.Error(t, err)
+}
+
+type testRoots struct{ roots []mcplib.Root }
+
+func (r *testRoots) ListRoots(context.Context, mcplib.ListRootsRequest) (*mcplib.ListRootsResult, error) {
+	return &mcplib.ListRootsResult{Roots: r.roots}, nil
+}
+
+func TestProjectSelection(t *testing.T) {
+	t.Parallel()
+	a := filepath.Join(t.TempDir(), "repo 中文")
+	require.NoError(t, os.Mkdir(a, 0755))
+	b := t.TempDir()
+	path := filepath.ToSlash(a)
+	if runtime.GOOS == "windows" {
+		path = "/" + path
+	}
+	root := mcplib.Root{URI: (&url.URL{Scheme: "file", Path: path}).String()}
+	client := &testRoots{}
+	session := server.NewInProcessSessionWithHandlers("roots", nil, nil, client)
+	var caps mcplib.ClientCapabilities
+	require.NoError(t, json.Unmarshal([]byte(`{"roots":{}}`), &caps))
+	session.SetClientCapabilities(caps)
+	info := NewServer("")
+	ctx := info.Server.WithContext(t.Context(), session)
+	for _, tc := range []struct {
+		name     string
+		roots    []mcplib.Root
+		explicit string
+		want     string
+	}{
+		{"none", nil, "", ""},
+		{"unique", []mcplib.Root{root}, "", a},
+		{"multiple", []mcplib.Root{root, root}, "", ""},
+		{"remote", []mcplib.Root{{URI: "https://example.com/"}}, "", ""},
+		{"relative", []mcplib.Root{root}, ".", ""},
+		{"explicit", []mcplib.Root{root}, b, b},
+		{"fresh", []mcplib.Root{root}, "", a},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client.roots = tc.roots
+			req := mcplib.CallToolRequest{}
+			if tc.explicit != "" {
+				req.Params.Arguments = map[string]any{"project_dir": tc.explicit}
+			}
+			result, err := info.Server.ListTools()["loop_doctor"].Handler(ctx, req)
+			require.NoError(t, err)
+			content := result.Content[0].(mcplib.TextContent).Text
+			require.Equal(t, tc.want == "", result.IsError, content)
+			if tc.want != "" {
+				var report struct {
+					Root string `json:"root_dir"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(content), &report))
+				require.Equal(t, tc.want, report.Root)
+			}
+		})
+	}
+	for _, tool := range info.Server.ListTools() {
+		require.Contains(t, tool.Tool.InputSchema.Properties, "project_dir")
+		result, err := tool.Handler(t.Context(), mcplib.CallToolRequest{})
+		require.NoError(t, err)
+		require.True(t, result.IsError)
+	}
+	fixed := NewServer(a)
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"project_dir": b}
+	result, err := fixed.Server.ListTools()["loop_doctor"].Handler(ctx, req)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
 }

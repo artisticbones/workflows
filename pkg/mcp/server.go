@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -23,6 +24,7 @@ type ServerInfo struct {
 }
 
 // NewServer builds the looper MCPServer with all core tools and session workflow prompt.
+// An empty rootDir enables per-request project selection.
 func NewServer(rootDir string) *ServerInfo {
 	s := server.NewMCPServer(
 		"looper",
@@ -32,16 +34,34 @@ func NewServer(rootDir string) *ServerInfo {
 	)
 
 	info := &ServerInfo{Server: s}
+	resolve := projectResolver{fixed: rootDir, roots: s.RequestRoots}
+	addTool := func(tool mcplib.Tool, handler func(context.Context, mcplib.CallToolRequest, string) (*mcplib.CallToolResult, error)) {
+		if rootDir == "" {
+			mcplib.WithString("project_dir", mcplib.Description(projectDescription))(&tool)
+		}
+		s.AddTool(tool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			raw, provided := req.GetArguments()["project_dir"]
+			path, ok := raw.(string)
+			if provided && (!ok || strings.TrimSpace(path) == "") {
+				return mcplib.NewToolResultError(projectDescription), nil
+			}
+			dir, err := resolve.directory(ctx, path)
+			if err != nil {
+				return mcplib.NewToolResultError(err.Error()), nil
+			}
+			return handler(ctx, req, dir)
+		})
+		info.Tools = append(info.Tools, tool.Name)
+	}
 
 	// 1. loop_doctor
 	doctorTool := mcplib.NewTool(
 		"loop_doctor",
 		mcplib.WithDescription("Check git, repository status, and .loop/config.yaml health."),
 	)
-	s.AddTool(doctorTool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	addTool(doctorTool, func(ctx context.Context, req mcplib.CallToolRequest, rootDir string) (*mcplib.CallToolResult, error) {
 		return jsonToolResult(gate.RunDoctor(ctx, rootDir)), nil
 	})
-	info.Tools = append(info.Tools, "loop_doctor")
 
 	// 2. loop_verify
 	verifyTool := mcplib.NewTool(
@@ -50,7 +70,7 @@ func NewServer(rootDir string) *ServerInfo {
 		mcplib.WithString("task_name", mcplib.Required(), mcplib.Description("Task identifier for state tracking")),
 		mcplib.WithString("stage", mcplib.Description("Optional specific stage name (defaults to current active pipeline stage)")),
 	)
-	s.AddTool(verifyTool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	addTool(verifyTool, func(ctx context.Context, req mcplib.CallToolRequest, rootDir string) (*mcplib.CallToolResult, error) {
 		taskName := strings.TrimSpace(req.GetString("task_name", ""))
 		if taskName == "" {
 			taskName = "default"
@@ -62,7 +82,6 @@ func NewServer(rootDir string) *ServerInfo {
 		}
 		return jsonToolResult(res), nil
 	})
-	info.Tools = append(info.Tools, "loop_verify")
 
 	// 3. loop_report
 	reportTool := mcplib.NewTool(
@@ -70,7 +89,7 @@ func NewServer(rootDir string) *ServerInfo {
 		mcplib.WithDescription("Generate deterministic completion and human-decision REPORT.md (facts only, no suggested solutions)."),
 		mcplib.WithString("task_name", mcplib.Required(), mcplib.Description("Task identifier")),
 	)
-	s.AddTool(reportTool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	addTool(reportTool, func(ctx context.Context, req mcplib.CallToolRequest, rootDir string) (*mcplib.CallToolResult, error) {
 		taskName := strings.TrimSpace(req.GetString("task_name", ""))
 		if taskName == "" {
 			taskName = "default"
@@ -81,7 +100,6 @@ func NewServer(rootDir string) *ServerInfo {
 		}
 		return jsonToolResult(rep), nil
 	})
-	info.Tools = append(info.Tools, "loop_report")
 
 	// 3. loop_start
 	startTool := mcplib.NewTool(
@@ -89,7 +107,7 @@ func NewServer(rootDir string) *ServerInfo {
 		mcplib.WithDescription("Create an isolated git worktree ../wt-<task> on branch loop/<task>."),
 		mcplib.WithString("task_name", mcplib.Required(), mcplib.Description("Task identifier")),
 	)
-	s.AddTool(startTool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	addTool(startTool, func(ctx context.Context, req mcplib.CallToolRequest, rootDir string) (*mcplib.CallToolResult, error) {
 		taskName := strings.TrimSpace(req.GetString("task_name", ""))
 		if taskName == "" {
 			return mcplib.NewToolResultError("task_name is required"), nil
@@ -103,7 +121,6 @@ func NewServer(rootDir string) *ServerInfo {
 			"branch":        sandbox.BranchName(taskName),
 		}), nil
 	})
-	info.Tools = append(info.Tools, "loop_start")
 
 	// 4. loop_cleanup
 	cleanupTool := mcplib.NewTool(
@@ -113,7 +130,7 @@ func NewServer(rootDir string) *ServerInfo {
 		mcplib.WithBoolean("merge", mcplib.Description("Merge loop/<task> into current branch before cleanup")),
 		mcplib.WithBoolean("force", mcplib.Description("Force removal of unmerged worktree and branch")),
 	)
-	s.AddTool(cleanupTool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	addTool(cleanupTool, func(ctx context.Context, req mcplib.CallToolRequest, rootDir string) (*mcplib.CallToolResult, error) {
 		taskName := strings.TrimSpace(req.GetString("task_name", ""))
 		if taskName == "" {
 			return mcplib.NewToolResultError("task_name is required"), nil
@@ -125,7 +142,6 @@ func NewServer(rootDir string) *ServerInfo {
 		}
 		return jsonToolResult(map[string]string{"cleaned": taskName}), nil
 	})
-	info.Tools = append(info.Tools, "loop_cleanup")
 
 	// Prompt: loop_workflow
 	wfPrompt := mcplib.NewPrompt(
@@ -133,10 +149,24 @@ func NewServer(rootDir string) *ServerInfo {
 		mcplib.WithPromptDescription("Session instructions injecting zero-interruption rules and user AGENTS.md."),
 		mcplib.WithArgument("agents_file", mcplib.ArgumentDescription("Optional path to user-provided AGENTS.md or agent.md")),
 	)
+	if rootDir == "" {
+		mcplib.WithArgument("project_dir", mcplib.ArgumentDescription(projectDescription))(&wfPrompt)
+	}
 	s.AddPrompt(wfPrompt, func(ctx context.Context, req mcplib.GetPromptRequest) (*mcplib.GetPromptResult, error) {
-		promptText, err := buildWorkflowPrompt(rootDir, req.Params.Arguments["agents_file"])
+		dir, err := resolve.directory(ctx, req.Params.Arguments["project_dir"])
 		if err != nil {
 			return nil, err
+		}
+		agents := req.Params.Arguments["agents_file"]
+		if agents != "" && !filepath.IsAbs(agents) {
+			agents = filepath.Join(dir, agents)
+		}
+		promptText, err := buildWorkflowPrompt(dir, agents)
+		if err != nil {
+			return nil, err
+		}
+		if rootDir == "" {
+			promptText += fmt.Sprintf("\n- 每次调用 Looper 工具均传入原项目 project_dir=%q。启动任务后只在返回的 worktree_path 中修改代码。", dir)
 		}
 		return mcplib.NewGetPromptResult(
 			"looper session workflow",

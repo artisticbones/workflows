@@ -150,6 +150,7 @@ flowchart TD
 - **文件**：`pkg/mcp/server.go`
 - **核心职责**：
   - 基于 `github.com/mark3labs/mcp-go` 暴露 5 个工具：`loop_doctor`、`loop_verify`、`loop_report`、`loop_start`、`loop_cleanup`。
+  - 工具与 Prompt 共用项目解析入口。启动参数 `--dir` 固定项目，否则按请求读取 `project_dir` 或查询唯一的本地 MCP Root。无共享当前目录，多个 Roots 时要求显式传参。
   - 注册 `loop_workflow` 会话 Prompt，动态注入 `SessionGuidelines`、用户 `AGENTS.md` 及多阶段决策指令（`RETRY` / `STAGE_PASSED` / `STAGE_ROLLED_BACK` / `PASS` / `STOP_*`）。
 
 ---
