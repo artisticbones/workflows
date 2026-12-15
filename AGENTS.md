@@ -6,7 +6,7 @@ Instructions file for coding agents.
 
 * Use the minimum Go version specified in go.mod
 * Warn the user about an old Go version
-* The project uses GNU make for building binaries and images. See Makefile
+* Use GNU Make to build the looper binary with `make build`. See Makefile.
 
 ## Commands
 
@@ -19,12 +19,12 @@ go test -v ./pkg/<pkg>/...                     # run tests in specific package
 go test -v -test.run TestName ./pkg/<pkg>/...  # run a specific test
 ```
 
-For full verification use dedicated make targets (only when requested).
+Use dedicated make targets only when requested.
 
 ```bash
-make test                                      # run full test suite
-make test-integration                          # run integration test suite
-make test-fuzz                                 # run fuzz tests
+make test                                      # run ./pkg/... with -count=1, matching CI
+make test-integration                          # run ./pkg/... with the integration build tag
+make test-fuzz                                 # invoke go test -fuzz=. -fuzztime=10s ./pkg/...
 ```
 
 ## Code Style
