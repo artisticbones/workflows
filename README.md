@@ -194,7 +194,16 @@ Looper 先让 Agent 读取原提示并继续处理现有修改，成功后才进
 
 ### 交付与排错
 
-`run` 的产物位于项目同级的 `wt-<task>`。以下文件均相对于该目录下的 `.loop/state/<task>/`。合并清理会删除任务工作区和运行记录，需要留档时请先复制。
+CLI 和 MCP 新任务默认在项目内的 `.loop/worktrees/<task>` 执行。可以在 `.loop/config.yaml` 设置父目录。
+
+```yaml
+sandbox:
+  worktree_dir: .loop/worktrees
+```
+
+相对路径以项目根目录为基准，也接受绝对路径（如 `D:/Looper/worktrees`）。设置为 `..` 可沿用 `../wt-<task>`。外部目录需要 Agent 有写权限。已有任务按 Git 登记的分支和路径继续使用，修改配置不会搬迁任务。项目内的任务目录通过本地 Git 排除规则忽略。
+
+以下文件均相对于该目录下的 `.loop/state/<task>/`。合并清理会删除任务工作区和运行记录，需要留档时请先复制。
 
 | 现象 | 检查位置与处理 |
 | --- | --- |

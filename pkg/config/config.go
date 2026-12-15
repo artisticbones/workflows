@@ -17,6 +17,8 @@ import (
 const (
 	// LoopDirName is the directory storing looper configuration, specs, and runtime state.
 	LoopDirName = ".loop"
+	// DefaultWorktreeDir keeps new task worktrees inside the project.
+	DefaultWorktreeDir = LoopDirName + "/worktrees"
 	// ConfigFileName is the configuration filename inside LoopDirName.
 	ConfigFileName = "config.yaml"
 	// defaultAgentTimeoutSec is the default per-invocation timeout for external Agent CLIs.
@@ -30,11 +32,17 @@ const (
 
 // Config represents .loop/config.yaml.
 type Config struct {
+	Sandbox        SandboxConfig        `yaml:"sandbox"`
 	Version        string               `yaml:"version"`
 	Language       string               `yaml:"language,omitempty"`
 	Gates          GatesConfig          `yaml:"gates"`
 	CircuitBreaker CircuitBreakerConfig `yaml:"circuit_breaker"`
 	Agents         AgentsConfig         `yaml:"agents"`
+}
+
+// SandboxConfig controls the parent directory of new task worktrees.
+type SandboxConfig struct {
+	WorktreeDir string `yaml:"worktree_dir"`
 }
 
 // StageConfig defines one ordered verification stage in the pipeline (e.g. unit, mock, smoke, e2e).
@@ -473,6 +481,7 @@ func Load(rootDir string) (*Config, error) {
 func baseConfig() *Config {
 	return &Config{
 		Version: "1",
+		Sandbox: SandboxConfig{WorktreeDir: DefaultWorktreeDir},
 		Gates: GatesConfig{
 			TimeoutSec: 120,
 			RequiredDocs: []string{

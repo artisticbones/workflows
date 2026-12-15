@@ -25,6 +25,7 @@ func StartTask(ctx context.Context, rootDir, taskName string) (string, error) {
 		return "", err
 	}
 	sb := sandbox.NewGitManager(rootDir)
+	sb.WorktreeDir = cfg.Sandbox.WorktreeDir
 	wtPath, err := sb.Create(ctx, taskName)
 	if err != nil {
 		return "", err
@@ -94,7 +95,10 @@ func CheckMergeReady(rootDir, taskName string) error {
 		return fmt.Errorf("merge blocked: no verification stages configured")
 	}
 
-	workDir := resolveWorktreeDir(rootDir, taskName)
+	workDir, _, err := resolveTaskWorkspace(context.Background(), rootDir, taskName)
+	if err != nil {
+		return err
+	}
 
 	ev, err := state.Load(workDir, taskName)
 	if err != nil {
@@ -134,7 +138,10 @@ func VerifyTask(ctx context.Context, rootDir, taskName, stageName string) (*Veri
 	if err != nil {
 		return nil, err
 	}
-	workDir, sb := resolveTaskWorkspace(ctx, rootDir, taskName)
+	workDir, sb, err := resolveTaskWorkspace(ctx, rootDir, taskName)
+	if err != nil {
+		return nil, err
+	}
 	return NewGateRunner(workDir, cfg, sb).VerifyStage(ctx, taskName, stageName)
 }
 
@@ -144,31 +151,29 @@ func GenerateTaskReport(ctx context.Context, rootDir, taskName string) (*report.
 	if err != nil {
 		return nil, err
 	}
-	workDir, sb := resolveTaskWorkspace(ctx, rootDir, taskName)
+	workDir, sb, err := resolveTaskWorkspace(ctx, rootDir, taskName)
+	if err != nil {
+		return nil, err
+	}
 	return report.Generate(ctx, workDir, taskName, cfg, sb)
 }
 
-func resolveTaskWorkspace(ctx context.Context, rootDir, taskName string) (string, *sandbox.GitManager) {
+func resolveTaskWorkspace(ctx context.Context, rootDir, taskName string) (string, *sandbox.GitManager, error) {
+	if err := sandbox.ValidateTaskName(taskName); err != nil {
+		return "", nil, err
+	}
 	if !isGitRepo(ctx, rootDir) || !hasGitHead(ctx, rootDir) {
-		return rootDir, nil
+		return rootDir, nil, nil
 	}
 	gm := sandbox.NewGitManager(rootDir)
-	return resolveWorktreeDirWithManager(gm, rootDir, taskName), gm
-}
-
-func resolveWorktreeDir(rootDir, taskName string) string {
-	return resolveWorktreeDirWithManager(sandbox.NewGitManager(rootDir), rootDir, taskName)
-}
-
-func resolveWorktreeDirWithManager(gm *sandbox.GitManager, rootDir, taskName string) string {
-	if taskName != "" {
-		if wtPath := gm.WorktreePath(taskName); wtPath != "" {
-			if info, err := os.Stat(wtPath); err == nil && info.IsDir() {
-				return wtPath
-			}
-		}
+	dir, err := gm.FindWorktree(ctx, taskName)
+	if err != nil {
+		return "", nil, err
 	}
-	return rootDir
+	if dir == "" {
+		dir = rootDir
+	}
+	return dir, gm, nil
 }
 
 func isGitRepo(ctx context.Context, dir string) bool {

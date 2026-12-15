@@ -53,14 +53,15 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	sb := sandbox.NewGitManager(opts.RootDir)
-	wtPath := sb.WorktreePath(opts.TaskName)
-	if _, err := os.Stat(wtPath); os.IsNotExist(err) {
+	wtPath, err := sb.FindWorktree(ctx, opts.TaskName)
+	if err != nil {
+		return err
+	}
+	if wtPath == "" {
 		wtPath, err = gate.StartTask(ctx, opts.RootDir, opts.TaskName)
 		if err != nil {
 			return err
 		}
-	} else if err != nil {
-		return fmt.Errorf("stat worktree %s: %w", wtPath, err)
 	}
 
 	gateRunner := gate.NewGateRunner(wtPath, cfg, sb)

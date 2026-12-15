@@ -64,7 +64,7 @@ flowchart TD
 | `cmd/init.go` | `looper init` | 多语言探测并初始化 `.loop/config.yaml`、`SPEC.md`、`AGENTS.md` |
 | `cmd/doctor.go` | `looper doctor` | 检查 Git、仓库状态、配置合法性及测试命令可执行性 |
 | `cmd/audit.go` | `looper audit` | 汇总提示词与配置资产，调用只读 Agent CLI 审查规则对冲 |
-| `cmd/start.go` | `looper start` | 在 `../wt-<task>` 创建隔离 Worktree 与 `loop/<task>` 分支 |
+| `cmd/start.go` | `looper start` | 在 `.loop/worktrees/<task>` 创建隔离 Worktree 与 `loop/<task>` 分支 |
 | `cmd/verify.go` | `looper verify` | 推进多阶段验证门禁并输出结构化 `VerifyResult` |
 | `cmd/report.go` | `looper report` | 按需生成确定性无建议交付报告 `REPORT.md` |
 | `cmd/run.go` | `looper run` | 无人值守外循环编排（Worktree + 门禁 + 外部 Agent CLI） |
@@ -96,7 +96,7 @@ flowchart TD
 - **文件**：`pkg/sandbox/git.go`
 - **核心职责**：
   - `GitManager` 封装全部 Git 操作：
-    - `Create` / `Cleanup`：创建与清理 `../wt-<task>`（`loop/<task>` 分支），自动同步 `.loop/`（排除 `state/`）并打初始快照。
+    - `Create` / `Cleanup`：创建与清理 `.loop/worktrees/<task>`（`loop/<task>` 分支），自动同步 `.loop/`（排除 `state/`、`worktrees/` 和嵌套 Git 仓库）并打初始快照。
     - `GuardProtected`：扫描未暂存与已暂存（`--cached`）差异，命中 `protected_regex` 的文件立即取消暂存并还原 `HEAD`（新建暂存文件则删除），返回 `violated_files`。
     - `Checkpoint` / `RollbackToCommit`：阶段通过时提交检查点（排除 `.loop/state`）；触发回滚时硬重置到阶段入口 `EntryCommit` 并清理未跟踪文件（保留 `.loop/state`）。
     - `ChangedFiles` / `FileHistory`：统计本阶段改动文件，并通过 `git cat-file` + `git log` 判断问题文件是否属于任务基线前已存在的历史代码。
@@ -217,23 +217,24 @@ flowchart TD
 以下为执行 `looper run feat-order` 后的目录示例。主目录提供配置，任务工作区保存分支代码及运行记录。
 
 ```text
-projects/
-├── target-repo/
-│   └── .loop/
-│       ├── config.yaml
-│       ├── SPEC.md
-│       ├── AGENTS.md
-│       ├── DESIGN.md                # 默认要求，用户准备
-│       └── TEST_PLAN.md             # 默认要求，用户准备
-└── wt-feat-order/                   # 分支 loop/feat-order
-    └── .loop/
-        └── state/feat-order/
-            ├── evidence.json        # 阶段、历史与可选的 pending_resume
-            ├── prompt_1.md          # 需要修复时写入，按阶段内轮次命名
-            └── REPORT.md            # 终态生成或手动运行 report
+target-repo/
+└── .loop/
+    ├── config.yaml
+    ├── SPEC.md
+    ├── AGENTS.md
+    ├── DESIGN.md                    # 默认要求，用户准备
+    ├── TEST_PLAN.md                 # 默认要求，用户准备
+    └── worktrees/
+        └── feat-order/              # 分支 loop/feat-order
+            └── .loop/state/feat-order/
+                ├── evidence.json    # 阶段、历史与可选的 pending_resume
+                ├── prompt_1.md      # 按阶段内轮次命名
+                └── REPORT.md        # 终态生成或手动运行 report
 ```
 
-- `StartTask` 从 HEAD 创建任务分支，复制主目录的 `.loop/`（排除状态目录），并同步自定义相对路径前置文档。快照可能包含主目录尚未提交的配置改动。
+- CLI 和 MCP 共享 `sandbox.worktree_dir`。相对路径从项目根目录解析，支持绝对路径，设为 `..` 时使用旧布局 `../wt-<task>`。项目内任务目录通过 Git 的 `info/exclude` 忽略。
+- 恢复、验证、报告与清理按当前仓库的 `git worktree list --porcelain -z` 查找 `loop/<task>`，校验路径和 Git 公共目录，兼容旧任务及配置变更。
+- `StartTask` 从 HEAD 创建任务分支，复制主目录的 `.loop/`（排除状态与工作树目录），并同步自定义相对路径前置文档。快照可能包含主目录尚未提交的配置改动。
 - `verify` 和 `report` 在有 HEAD 的 Git 仓库中优先使用同名任务工作区，否则使用项目目录。无 Git 或无 HEAD 时跳过 Git 保护、提交和实际回滚。
 - `CheckMergeReady` 要求每个配置阶段为 `passed`，或同时满足 `continue_on_fail: true` 和 `rolled_back`，并要求报告文件存在。
 - `cleanup --merge` 执行 `git merge --no-ff` 合入当前分支。合并失败时保留现场。合并成功后删除任务工作区的 `.loop/state/`，移除 worktree 并清理任务分支。需长期保存的运行证据应在清理前归档。

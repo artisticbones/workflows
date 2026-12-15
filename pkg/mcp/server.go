@@ -86,7 +86,7 @@ func NewServer(rootDir string) *ServerInfo {
 	// 3. loop_start
 	startTool := mcplib.NewTool(
 		"loop_start",
-		mcplib.WithDescription("Create an isolated git worktree ../wt-<task> on branch loop/<task>."),
+		mcplib.WithDescription("Create an isolated git worktree in the configured directory on branch loop/<task>."),
 		mcplib.WithString("task_name", mcplib.Required(), mcplib.Description("Task identifier")),
 	)
 	s.AddTool(startTool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
