@@ -233,3 +233,51 @@ func TestRun_PausesOnAgentTimeoutAndResumesWithoutBurningRound(t *testing.T) {
 	require.Equal(t, "PASS", evAfter.History[1].Decision)
 	require.NoError(t, sb.Cleanup(context.Background(), "timeout-resume-task", false, true))
 }
+
+func TestRun_TripsCircuitBreakerOnThreeIdenticalErrorFingerprints(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTestGitRepo(t)
+	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+	seedRequiredDocs(t, repo)
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = nil
+	cfg.CircuitBreaker.MaxRounds = 5
+	cfg.CircuitBreaker.StopOnSameError = false
+	cfg.CircuitBreaker.RollbackOnRegression = false
+	if runtime.GOOS == "windows" {
+		cfg.Gates.TestCmd = "if exist r2.txt (echo 2026-12-17T10:00:03Z FAIL TestLoopBreaker (0.03s) 0xc00003 & exit /b 1) else if exist r1.txt (echo 2026-12-17T10:00:02Z FAIL TestLoopBreaker (0.02s) 0xc00002 & exit /b 1) else (echo 2026-12-17T10:00:01Z FAIL TestLoopBreaker (0.01s) 0xc00001 & exit /b 1)"
+		cfg.Agents.Commands["claude"] = []string{"cmd", "/C", "if exist r1.txt (echo 2 > r2.txt) else (echo 1 > r1.txt)"}
+	} else {
+		cfg.Gates.TestCmd = "if [ -f r2.txt ]; then echo '2026-12-17T10:00:03Z FAIL TestLoopBreaker (0.03s) 0xc00003'; elif [ -f r1.txt ]; then echo '2026-12-17T10:00:02Z FAIL TestLoopBreaker (0.02s) 0xc00002'; else echo '2026-12-17T10:00:01Z FAIL TestLoopBreaker (0.01s) 0xc00001'; fi; exit 1"
+		cfg.Agents.Commands["claude"] = []string{"sh", "-c", "if [ -f r1.txt ]; then echo 2 > r2.txt; else echo 1 > r1.txt; fi"}
+	}
+	raw, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
+
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	err = Run(context.Background(), Options{
+		RootDir:   repo,
+		TaskName:  "breaker-trip-task",
+		AgentName: "claude",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), BreakerStatusTripped)
+
+	sb := sandbox.NewGitManager(repo)
+	wtPath := sb.WorktreePath("breaker-trip-task")
+	ev, err := state.Load(wtPath, "breaker-trip-task")
+	require.NoError(t, err)
+	require.Equal(t, "unit", ev.CurrentPhase)
+	require.NotNil(t, ev.BreakerState)
+	require.True(t, ev.BreakerState.Tripped)
+	require.Equal(t, BreakerStatusTripped, ev.BreakerState.Status)
+	require.Equal(t, 3, ev.BreakerState.ConsecutiveSameError)
+	require.NoError(t, sb.Cleanup(context.Background(), "breaker-trip-task", false, true))
+}

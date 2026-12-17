@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/artisticbones/workflows/pkg/audit"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/report"
 	"github.com/artisticbones/workflows/pkg/sandbox"
@@ -123,9 +124,17 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	}
 	st := ev.Stage(stageCfg.Name)
 
+	tamperViolations, err := r.runTamperCheck(ctx, taskName)
+	if err != nil {
+		return nil, err
+	}
+
 	violated, touchedFiles, err := r.prepareSandboxState(ctx, ev, st)
 	if err != nil {
 		return nil, err
+	}
+	for _, tv := range tamperViolations {
+		violated = mergeUnique(violated, []string{tv.File})
 	}
 	if err := r.Config.Gates.ValidateRequiredDocs(r.WorkDir); err != nil {
 		return nil, err
@@ -134,7 +143,25 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	ev.CurrentRound++
 	st.Round++
 
-	rawOut, passed := r.runStageCommands(ctx, stageIdx, stageCfg)
+	var (
+		rawOut string
+		passed bool
+	)
+	if len(tamperViolations) > 0 {
+		passed = false
+		rawOut = formatTamperViolations(tamperViolations)
+	} else {
+		astViolations, astErr := r.runASTCheck(taskName, touchedFiles)
+		if astErr != nil {
+			return nil, astErr
+		}
+		if len(astViolations) > 0 {
+			passed = false
+			rawOut = formatASTViolations(astViolations)
+		} else {
+			rawOut, passed = r.runStageCommands(ctx, stageIdx, stageCfg)
+		}
+	}
 
 	res := &VerifyResult{
 		Stage:         stageCfg.Name,
@@ -182,6 +209,20 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		return nil, fmt.Errorf("save state: %w", err)
 	}
 
+	penalized := len(res.ViolatedFiles) > 0 || res.RolledBack ||
+		res.Decision == DecisionStopCircuitBreaker || res.Decision == DecisionStopMaxRounds
+	if err := audit.AppendTrajectory(r.WorkDir, audit.TrajectoryEntry{
+		TaskID:    taskName,
+		Phase:     stageCfg.Name,
+		Round:     st.Round,
+		ErrorSig:  res.ErrorHash,
+		ErrorTail: state.TailLines(res.ErrorTail, 8),
+		Reward:    audit.ComputeReward(res.Passed, penalized),
+		DiffStat:  formatDiffStat(touchedFiles),
+	}); err != nil {
+		return nil, fmt.Errorf("append trajectory: %w", err)
+	}
+
 	if generateReport {
 		rep, repErr := report.Generate(ctx, r.WorkDir, taskName, r.Config, r.Sandbox)
 		if repErr != nil {
@@ -191,6 +232,61 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	}
 
 	return res, nil
+}
+
+func (r *GateRunner) runTamperCheck(ctx context.Context, taskName string) ([]TamperViolation, error) {
+	baseline, err := LoadProtectedHashes(r.WorkDir, taskName)
+	if err != nil {
+		return nil, err
+	}
+	if baseline == nil {
+		hashes, err := ComputeProtectedHashes(r.WorkDir, r.Config.Gates.EffectiveProtectedRegex())
+		if err != nil {
+			return nil, err
+		}
+		if err := SaveProtectedHashes(r.WorkDir, taskName, hashes); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return VerifyAndRestoreProtected(ctx, r.WorkDir, baseline)
+}
+
+func (r *GateRunner) runASTCheck(taskName string, touchedFiles []string) ([]ASTViolation, error) {
+	currentSigs, err := SnapshotExportedSignatures(r.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+	baselineSigs, err := LoadSignatureBaseline(r.WorkDir, taskName)
+	if err != nil {
+		return nil, err
+	}
+
+	var violations []ASTViolation
+	if baselineSigs == nil {
+		if err := SaveSignatureBaseline(r.WorkDir, taskName, currentSigs); err != nil {
+			return nil, err
+		}
+	} else {
+		violations = append(violations, CompareSignatureBaseline(baselineSigs, currentSigs)...)
+	}
+
+	var antiCheat []ASTViolation
+	if r.Sandbox != nil {
+		if len(touchedFiles) > 0 {
+			antiCheat, err = ScanAntiCheat(r.WorkDir, touchedFiles)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		antiCheat, err = ScanAntiCheat(r.WorkDir, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	violations = append(violations, antiCheat...)
+	return violations, nil
 }
 
 func (r *GateRunner) prepareSandboxState(ctx context.Context, ev *state.Evidence, st *state.StageState) ([]string, []string, error) {
@@ -495,4 +591,11 @@ func countFailures(s string) int {
 		return 1
 	}
 	return total
+}
+
+func formatDiffStat(touchedFiles []string) string {
+	if len(touchedFiles) == 0 {
+		return "0 files changed"
+	}
+	return fmt.Sprintf("%d files changed: %s", len(touchedFiles), strings.Join(touchedFiles, ", "))
 }

@@ -1,0 +1,40 @@
+version: "1"
+name: "rate-limiter-module"
+base_branch: "main"
+max_concurrency: 3
+
+nodes:
+  # N1 与 N2 均为叶子节点且 write_set 互不相交 -> 调度器应并发拉起 2 个 worktree
+  - id: "N1_REDIS_STORE"
+    description: "实现 Redis 滑动窗口存储层"
+    depends_on: []
+    write_set:
+      - "pkg/store/redis/"
+    gate_cmd: "go test -race -v ./pkg/store/redis/..."
+
+  - id: "N2_RULE_PARSER"
+    description: "实现限流规则热加载解析器"
+    depends_on: []
+    write_set:
+      - "pkg/rule/"
+    gate_cmd: "go test -race -v ./pkg/rule/..."
+
+  # N3 与 N2 存在目录前缀重叠 (pkg/rule/ 与 pkg/rule/validator.go)
+  # 即使 N3 没有声明 depends_on: [N2]，调度器也必须串行化执行，满足不变量 I2
+  - id: "N3_RULE_VALIDATOR"
+    description: "补充规则边界校验器"
+    depends_on: []
+    write_set:
+      - "pkg/rule/validator.go"
+      - "pkg/rule/validator_test.go"
+    gate_cmd: "go test -race -v ./pkg/rule/..."
+
+  # N4 依赖 N1 与 N2，必须在两者均通过门禁并合入集成分支后才解锁
+  - id: "N4_LIMITER_CORE"
+    description: "组装核心限流引擎并跑通并发 Fuzz 测试"
+    depends_on:
+      - "N1_REDIS_STORE"
+      - "N2_RULE_PARSER"
+    write_set:
+      - "pkg/limiter/"
+    gate_cmd: "go test -race -fuzz=FuzzAllow -fuzztime=5s ./pkg/limiter/..."

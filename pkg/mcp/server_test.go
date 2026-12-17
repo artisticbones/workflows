@@ -1,8 +1,10 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +14,10 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
+
+	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/loop"
 )
 
 func TestNewServer_RegistersToolsAndPrompts(t *testing.T) {
@@ -135,4 +141,84 @@ func TestProjectSelection(t *testing.T) {
 	result, err := fixed.Server.ListTools()["loop_doctor"].Handler(ctx, req)
 	require.NoError(t, err)
 	require.True(t, result.IsError)
+}
+
+func TestLoopVerify_ExposesBreakerStateAndKeepsStdoutClean(t *testing.T) {
+	dir := t.TempDir()
+	_, err := config.InitWithOptions(dir, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".loop", "DESIGN.md"), []byte("# Design\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".loop", "TEST_PLAN.md"), []byte("# Test Plan\n"), 0o644))
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = nil
+	cfg.CircuitBreaker.MaxRounds = 5
+	cfg.CircuitBreaker.StopOnSameError = false
+	if runtime.GOOS == "windows" {
+		cfg.Gates.TestCmd = "echo 2026-12-17T10:00:00Z FAIL TestDemo (0.01s) & exit /b 1"
+	} else {
+		cfg.Gates.TestCmd = "echo '2026-12-17T10:00:00Z FAIL TestDemo (0.01s)' && exit 1"
+	}
+	raw, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(dir), raw, 0o644))
+
+	// Capture os.Stdout to assert pkg/mcp never writes non-JSON-RPC logs to stdout.
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	t.Cleanup(func() {
+		os.Stdout = origStdout
+		_ = r.Close()
+		_ = w.Close()
+	})
+
+	info := NewServer(dir)
+	verifyHandler := info.Server.ListTools()["loop_verify"].Handler
+
+	var lastResp struct {
+		Decision        string `json:"decision"`
+		CurrentPhase    string `json:"current_phase"`
+		PhaseTransition string `json:"phase_transition"`
+		CircuitStatus   string `json:"circuit_status"`
+		BreakerState    *struct {
+			Tripped              bool   `json:"tripped"`
+			ConsecutiveSameError int    `json:"consecutive_same_error"`
+			LastErrorFingerprint string `json:"last_error_fingerprint"`
+		} `json:"breaker_state"`
+	}
+
+	for round := 1; round <= 3; round++ {
+		req := mcplib.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"task_name": "mcp-breaker-task"}
+		res, callErr := verifyHandler(context.Background(), req)
+		require.NoError(t, callErr)
+		text := res.Content[0].(mcplib.TextContent).Text
+		require.False(t, res.IsError, text)
+		require.NoError(t, json.Unmarshal([]byte(text), &lastResp))
+		require.Equal(t, "unit", lastResp.CurrentPhase)
+		require.NotEmpty(t, lastResp.PhaseTransition)
+		require.NotNil(t, lastResp.BreakerState)
+		require.Len(t, lastResp.BreakerState.LastErrorFingerprint, 16)
+
+		if round < 3 {
+			require.Equal(t, loop.BreakerStatusOK, lastResp.CircuitStatus)
+			require.False(t, lastResp.BreakerState.Tripped)
+		} else {
+			require.Equal(t, loop.BreakerStatusTripped, lastResp.CircuitStatus)
+			require.True(t, lastResp.BreakerState.Tripped)
+			require.Equal(t, 3, lastResp.BreakerState.ConsecutiveSameError)
+			require.Equal(t, "STOP_CIRCUIT_BREAKER", lastResp.Decision)
+			require.Contains(t, lastResp.PhaseTransition, loop.BreakerStatusTripped)
+		}
+	}
+
+	require.NoError(t, w.Close())
+	os.Stdout = origStdout
+	var stdoutBuf bytes.Buffer
+	_, err = io.Copy(&stdoutBuf, r)
+	require.NoError(t, err)
+	require.Empty(t, stdoutBuf.String(), "pkg/mcp must never emit logs to os.Stdout")
 }

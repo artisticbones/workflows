@@ -39,7 +39,28 @@ func StartTask(ctx context.Context, rootDir, taskName string) (string, error) {
 			return "", fmt.Errorf("checkpoint synced required docs: %w", err)
 		}
 	}
+	if err := initTaskBaselines(wtPath, taskName, cfg); err != nil {
+		return "", err
+	}
 	return wtPath, nil
+}
+
+func initTaskBaselines(workDir, taskName string, cfg *config.Config) error {
+	hashes, err := ComputeProtectedHashes(workDir, cfg.Gates.EffectiveProtectedRegex())
+	if err != nil {
+		return fmt.Errorf("compute protected hashes baseline: %w", err)
+	}
+	if err := SaveProtectedHashes(workDir, taskName, hashes); err != nil {
+		return fmt.Errorf("save protected hashes baseline: %w", err)
+	}
+	sigs, err := SnapshotExportedSignatures(workDir)
+	if err != nil {
+		return fmt.Errorf("snapshot exported signatures baseline: %w", err)
+	}
+	if err := SaveSignatureBaseline(workDir, taskName, sigs); err != nil {
+		return fmt.Errorf("save exported signatures baseline: %w", err)
+	}
+	return nil
 }
 
 // CleanupTask enforces the final merge gate when merge is true, then cleans up the task worktree.

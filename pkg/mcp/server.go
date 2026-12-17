@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	stdlog "log"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -13,8 +15,19 @@ import (
 
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/gate"
+	"github.com/artisticbones/workflows/pkg/loop"
 	"github.com/artisticbones/workflows/pkg/sandbox"
+	"github.com/artisticbones/workflows/pkg/state"
 )
+
+// verifyToolResponse wraps gate.VerifyResult with circuit-breaker status and phase handoff hints.
+type verifyToolResponse struct {
+	*gate.VerifyResult
+	CurrentPhase    string              `json:"current_phase,omitempty"`
+	PhaseTransition string              `json:"phase_transition,omitempty"`
+	CircuitStatus   string              `json:"circuit_status"`
+	BreakerState    *state.BreakerState `json:"breaker_state,omitempty"`
+}
 
 // ServerInfo describes registered tools and prompts for inspection and testing.
 type ServerInfo struct {
@@ -80,7 +93,11 @@ func NewServer(rootDir string) *ServerInfo {
 		if err != nil {
 			return mcplib.NewToolResultError(fmt.Sprintf("verify failed: %v", err)), nil
 		}
-		return jsonToolResult(res), nil
+		resp, err := buildVerifyToolResponse(ctx, rootDir, taskName, res)
+		if err != nil {
+			return mcplib.NewToolResultError(fmt.Sprintf("update breaker state: %v", err)), nil
+		}
+		return jsonToolResult(resp), nil
 	})
 
 	// 3. loop_report
@@ -184,9 +201,90 @@ func NewServer(rootDir string) *ServerInfo {
 }
 
 // ServeStdio starts the MCP server over stdin/stdout.
+// All server error logs are strictly routed to os.Stderr to keep stdout pure JSON-RPC.
 func ServeStdio(rootDir string) error {
 	info := NewServer(rootDir)
-	return server.ServeStdio(info.Server)
+	return server.ServeStdio(
+		info.Server,
+		server.WithErrorLogger(stdlog.New(os.Stderr, "", stdlog.LstdFlags)),
+	)
+}
+
+func resolveWorkDir(ctx context.Context, rootDir, taskName string) string {
+	gm := sandbox.NewGitManager(rootDir)
+	if wt, err := gm.FindWorktree(ctx, taskName); err == nil && wt != "" {
+		return wt
+	}
+	return rootDir
+}
+
+func buildVerifyToolResponse(ctx context.Context, rootDir, taskName string, res *gate.VerifyResult) (*verifyToolResponse, error) {
+	workDir := resolveWorkDir(ctx, rootDir, taskName)
+	ev, err := state.Load(workDir, taskName)
+	if err != nil {
+		return nil, err
+	}
+
+	cb := loop.NewCircuitBreakerFromState(ev.BreakerState)
+	bState := cb.Record(res.ErrorTail, len(res.ViolatedFiles) > 0, res.Passed)
+
+	resCopy := *res
+	if bState.Tripped && resCopy.Decision == gate.DecisionRetry {
+		resCopy.Decision = gate.DecisionStopCircuitBreaker
+		if resCopy.ActionableAdvice == "" {
+			resCopy.ActionableAdvice = bState.Reason
+		} else {
+			resCopy.ActionableAdvice = resCopy.ActionableAdvice + "\n" + bState.Reason
+		}
+	}
+
+	currentPhase := resCopy.Stage
+	if (resCopy.Decision == gate.DecisionStagePassed || resCopy.Decision == gate.DecisionStageRolledBack) && resCopy.NextStage != "" {
+		currentPhase = resCopy.NextStage
+	}
+	ev.BreakerState = &bState
+	if currentPhase != "" {
+		ev.CurrentPhase = currentPhase
+	}
+	if err := state.Save(workDir, taskName, ev); err != nil {
+		return nil, err
+	}
+
+	circuitStatus := bState.Status
+	if circuitStatus == "" {
+		circuitStatus = loop.BreakerStatusOK
+	}
+	return &verifyToolResponse{
+		VerifyResult:    &resCopy,
+		CurrentPhase:    currentPhase,
+		PhaseTransition: formatPhaseTransition(&resCopy, bState),
+		CircuitStatus:   circuitStatus,
+		BreakerState:    &bState,
+	}, nil
+}
+
+func formatPhaseTransition(res *gate.VerifyResult, bState state.BreakerState) string {
+	if bState.Tripped {
+		return fmt.Sprintf("HALT_PHASE: %s (%s); stop retrying and call loop_report", res.Stage, loop.BreakerStatusTripped)
+	}
+	switch res.Decision {
+	case gate.DecisionPass:
+		return "ALL_PHASES_COMPLETE: all verification stages passed; ready for loop_report or loop_cleanup"
+	case gate.DecisionStagePassed:
+		if res.NextStage != "" {
+			return fmt.Sprintf("ADVANCE_PHASE: %s -> %s", res.Stage, res.NextStage)
+		}
+		return fmt.Sprintf("ADVANCE_PHASE: %s completed", res.Stage)
+	case gate.DecisionStageRolledBack:
+		if res.NextStage != "" {
+			return fmt.Sprintf("ROLLBACK_AND_ADVANCE_PHASE: %s -> %s", res.Stage, res.NextStage)
+		}
+		return fmt.Sprintf("ROLLBACK_AND_ADVANCE_PHASE: %s rolled back", res.Stage)
+	case gate.DecisionStopCircuitBreaker, gate.DecisionStopMaxRounds:
+		return fmt.Sprintf("HALT_PHASE: %s (%s); call loop_report for human decision", res.Stage, res.Decision)
+	default:
+		return fmt.Sprintf("STAY_PHASE: %s (round %d)", res.Stage, res.Round)
+	}
 }
 
 func jsonToolResult(v any) *mcplib.CallToolResult {
@@ -211,6 +309,6 @@ func buildWorkflowPrompt(rootDir, agentsFile string) (string, error) {
 	if cfg != nil {
 		sb.WriteString(cfg.Gates.FormatRequiredDocsSection())
 	}
-	sb.WriteString("\n\n- 每次代码修改后调用 loop_verify(task_name) 推进当前阶段门禁；收到 RETRY 则按报错继续修复，收到 STAGE_PASSED 或 STAGE_ROLLED_BACK 则继续下一阶段，仅在 PASS 或 STOP_* 时结束并可调用 loop_report(task_name) 查看交付报告。")
+	sb.WriteString("\n\n- 每次代码修改后调用 loop_verify(task_name) 推进当前阶段门禁；依据返回的 circuit_status 与 phase_transition 决定下一步：收到 RETRY 且 circuit_status=OK 则继续修复，收到 STAGE_PASSED 或 STAGE_ROLLED_BACK 则按 phase_transition 切换下一阶段，收到 PASS、STOP_* 或 CIRCUIT_TRIPPED 时立即停止并调用 loop_report(task_name) 查看交付报告。")
 	return sb.String(), nil
 }
