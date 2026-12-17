@@ -2,28 +2,54 @@ package adapter
 
 import (
 	"context"
+	"flag"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/artisticbones/workflows/pkg/config"
 )
 
+// TestHelperProcess is invoked as a fast, cross-platform subprocess by adapter tests
+// to avoid Windows PowerShell cold-start timeouts on CI runners.
+func TestHelperProcess(t *testing.T) {
+	args := flag.Args()
+	if len(args) == 0 {
+		return
+	}
+	switch args[0] {
+	case "looper-echo-stdin":
+		if _, err := io.Copy(os.Stdout, os.Stdin); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "looper-echo-arg":
+		if len(args) > 1 {
+			_, _ = fmt.Fprint(os.Stdout, args[1])
+		}
+		os.Exit(0)
+	case "looper-sleep":
+		time.Sleep(5 * time.Second)
+		os.Exit(0)
+	}
+}
+
 func TestRunner_StdinAndPlaceholderPromptDelivery(t *testing.T) {
 	t.Parallel()
 
-	readStdinCmd := []string{"cat"}
-	echoPromptCmd := []string{"sh", "-c", "printf '%s' {{PROMPT}}"}
-	echoPromptFileCmd := []string{"sh", "-c", "printf '%s' {{PROMPT_FILE}}"}
-	if runtime.GOOS == "windows" {
-		readStdinCmd = []string{"powershell", "-NoProfile", "-Command", "$input | Out-String"}
-		echoPromptCmd = []string{"cmd", "/C", "echo {{PROMPT}}"}
-		echoPromptFileCmd = []string{"cmd", "/C", "echo {{PROMPT_FILE}}"}
-	}
+	exe, err := os.Executable()
+	require.NoError(t, err)
+
+	readStdinCmd := []string{exe, "-test.run=^TestHelperProcess$", "--", "looper-echo-stdin"}
+	echoPromptCmd := []string{exe, "-test.run=^TestHelperProcess$", "--", "looper-echo-arg", "{{PROMPT}}"}
+	echoPromptFileCmd := []string{exe, "-test.run=^TestHelperProcess$", "--", "looper-echo-arg", "{{PROMPT_FILE}}"}
 
 	dir := t.TempDir()
 	// 40KB prompt exceeds Windows CreateProcess 32KB argv limit and must succeed over stdin.
@@ -104,10 +130,9 @@ func TestRunner_StdinAndPlaceholderPromptDelivery(t *testing.T) {
 func TestRunner_UsesAgentsTimeoutIndependentOfGatesTimeout(t *testing.T) {
 	t.Parallel()
 
-	sleepCmd := []string{"sh", "-c", "sleep 3"}
-	if runtime.GOOS == "windows" {
-		sleepCmd = []string{"cmd", "/C", "for /L %i in (1,1,50000000) do @rem"}
-	}
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	sleepCmd := []string{exe, "-test.run=^TestHelperProcess$", "--", "looper-sleep"}
 
 	dir := t.TempDir()
 	promptFile := filepath.Join(dir, "prompt.md")
@@ -118,7 +143,7 @@ func TestRunner_UsesAgentsTimeoutIndependentOfGatesTimeout(t *testing.T) {
 	cfg.Agents.TimeoutSec = 1
 	cfg.Agents.Commands["slow"] = sleepCmd
 
-	_, err := NewRunner(cfg).Execute(context.Background(), "slow", dir, promptFile)
+	_, err = NewRunner(cfg).Execute(context.Background(), "slow", dir, promptFile)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "timed out after 1s")
 }
