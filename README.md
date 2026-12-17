@@ -299,7 +299,7 @@ looper audit --dir /path/to/your-project --prompt-only
 │   ├── audit/          # 提示词与命令对冲审查 + 奖励标签 JSONL 轨迹落盘
 │   └── mcp/            # stdio MCP Server（熔断状态/阶段交接透出，stderr 日志隔离）
 ├── examples/           # BLUEPRINT.yaml DAG 并发调度示例
-├── docs/               # ARCHITECTURE.md、V2_UPGRADE_SPEC.md
+├── docs/               # ARCHITECTURE.md、V2_UPGRADE_SPEC.md、V1_VS_V2_GUIDE.md
 ├── AGENTS.md           # 本仓库开发与测试规范
 └── Makefile            # build / test / test-race / fuzz / vet / cross-build / verify-all
 ```
