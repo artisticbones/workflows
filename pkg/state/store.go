@@ -59,12 +59,26 @@ type ResumeState struct {
 	Reason     string `json:"reason"`
 }
 
+// BreakerState persists error-fingerprint and tamper circuit-breaker progress across rounds.
+type BreakerState struct {
+	Status                 string   `json:"status,omitempty"`
+	Tripped                bool     `json:"tripped,omitempty"`
+	Reason                 string   `json:"reason,omitempty"`
+	LastErrorFingerprint   string   `json:"last_error_fingerprint,omitempty"`
+	ConsecutiveSameError   int      `json:"consecutive_same_error,omitempty"`
+	ConsecutiveTamperCount int      `json:"consecutive_tamper_count,omitempty"`
+	RecentFingerprints     []string `json:"recent_fingerprints,omitempty"`
+}
+
 // Evidence stores cross-round and multi-stage verification state for a task.
 type Evidence struct {
 	TaskName          string                 `json:"task_name"`
 	BaseCommit        string                 `json:"base_commit,omitempty"`
 	CurrentStageIndex int                    `json:"current_stage_index"`
 	CurrentRound      int                    `json:"current_round"`
+	CurrentPhase      string                 `json:"current_phase,omitempty"`
+	ProtectedHashes   map[string]string      `json:"protected_hashes,omitempty"`
+	BreakerState      *BreakerState          `json:"breaker_state,omitempty"`
 	PendingResume     *ResumeState           `json:"pending_resume,omitempty"`
 	Stages            map[string]*StageState `json:"stages,omitempty"`
 	History           []RoundRecord          `json:"history"`
@@ -138,18 +152,44 @@ func Load(rootDir, taskName string) (*Evidence, error) {
 	return &ev, nil
 }
 
-// Save persists evidence to .loop/state/<task>/evidence.json.
+// Save atomically persists evidence to .loop/state/<task>/evidence.json
+// using a temp file in the target directory followed by os.Rename (Invariant I3).
 func Save(rootDir, taskName string, ev *Evidence) error {
 	p := EvidencePath(rootDir, taskName)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir state dir: %w", err)
 	}
 	data, err := json.MarshalIndent(ev, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal evidence: %w", err)
 	}
-	if err := os.WriteFile(p, data, 0o644); err != nil {
-		return fmt.Errorf("write evidence %s: %w", p, err)
+	tmp, err := os.CreateTemp(dir, "evidence-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp evidence file in %s: %w", dir, err)
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp evidence %s: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp evidence %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp evidence %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		return fmt.Errorf("rename evidence %s -> %s: %w", tmpPath, p, err)
+	}
+	cleanup = false
 	return nil
 }

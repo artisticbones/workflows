@@ -65,6 +65,12 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	gateRunner := gate.NewGateRunner(wtPath, cfg, sb)
+	initialEv, err := state.Load(wtPath, opts.TaskName)
+	if err != nil {
+		return fmt.Errorf("load initial state: %w", err)
+	}
+	breaker := NewCircuitBreakerFromState(initialEv.BreakerState)
+
 	lr := &loopRunner{
 		logger:      logger,
 		cfg:         cfg,
@@ -82,14 +88,24 @@ func Run(ctx context.Context, opts Options) error {
 		if err != nil {
 			return err
 		}
+
+		bState := breaker.Record(res.ErrorTail, len(res.ViolatedFiles) > 0, res.Passed)
+		phase := resolveCurrentPhase(res)
+		if err := persistBreakerAndPhase(wtPath, opts.TaskName, bState, phase); err != nil {
+			return err
+		}
+
 		_ = level.Info(logger).Log(
 			"msg", "stage verified",
 			"task", opts.TaskName,
 			"stage", res.Stage,
+			"phase", phase,
 			"round", res.Round,
 			"decision", res.Decision,
 			"failures", res.FailureCount,
 			"rolled_back", res.RolledBack,
+			"breaker_status", bState.Status,
+			"error_fingerprint", bState.LastErrorFingerprint,
 		)
 
 		switch res.Decision {
@@ -99,6 +115,16 @@ func Run(ctx context.Context, opts Options) error {
 			continue
 		case gate.DecisionStopCircuitBreaker, gate.DecisionStopMaxRounds:
 			return fmt.Errorf("stopped at stage %s with %s; see report: %s", res.Stage, res.Decision, res.ReportFile)
+		}
+
+		if bState.Tripped {
+			_ = level.Warn(logger).Log(
+				"msg", "circuit breaker tripped",
+				"task", opts.TaskName,
+				"stage", res.Stage,
+				"reason", bState.Reason,
+			)
+			return fmt.Errorf("stopped at stage %s with %s: %s", res.Stage, BreakerStatusTripped, bState.Reason)
 		}
 
 		promptFile := state.PromptPath(wtPath, opts.TaskName, res.Round)
@@ -217,4 +243,30 @@ func resolveAgentName(preferred, fallback string) string {
 		return preferred
 	}
 	return fallback
+}
+
+func resolveCurrentPhase(res *gate.VerifyResult) string {
+	if res == nil {
+		return ""
+	}
+	if (res.Decision == gate.DecisionStagePassed || res.Decision == gate.DecisionStageRolledBack) && res.NextStage != "" {
+		return res.NextStage
+	}
+	return res.Stage
+}
+
+func persistBreakerAndPhase(workDir, taskName string, bState state.BreakerState, phase string) error {
+	ev, err := state.Load(workDir, taskName)
+	if err != nil {
+		return fmt.Errorf("load state for breaker update: %w", err)
+	}
+	cp := bState
+	ev.BreakerState = &cp
+	if phase != "" {
+		ev.CurrentPhase = phase
+	}
+	if err := state.Save(workDir, taskName, ev); err != nil {
+		return fmt.Errorf("save breaker state: %w", err)
+	}
+	return nil
 }

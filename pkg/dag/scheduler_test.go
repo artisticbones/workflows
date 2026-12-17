@@ -1,0 +1,326 @@
+package dag
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestLoadBlueprint_ExampleFile(t *testing.T) {
+	t.Parallel()
+
+	bp, err := LoadBlueprint(filepath.Join("..", "..", "examples", "BLUEPRINT.yaml"))
+	require.NoError(t, err)
+	require.Equal(t, "1", bp.Version)
+	require.Equal(t, "rate-limiter-module", bp.Name)
+	require.Equal(t, 3, bp.EffectiveMaxConcurrency())
+	require.Len(t, bp.Nodes, 4)
+
+	order, err := TopoSort(bp)
+	require.NoError(t, err)
+	require.Len(t, order, 4)
+	// N4_LIMITER_CORE depends on N1_REDIS_STORE and N2_RULE_PARSER so it must come after both.
+	pos := make(map[string]int, len(order))
+	for i, n := range order {
+		pos[n.ID] = i
+	}
+	require.Less(t, pos["N1_REDIS_STORE"], pos["N4_LIMITER_CORE"])
+	require.Less(t, pos["N2_RULE_PARSER"], pos["N4_LIMITER_CORE"])
+}
+
+func TestWriteSetsOverlap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		a    []string
+		b    []string
+		want bool
+	}{
+		{
+			name: "disjoint sibling directories",
+			a:    []string{"pkg/store/redis/"},
+			b:    []string{"pkg/rule/"},
+			want: false,
+		},
+		{
+			name: "similar directory prefix names do not falsely collide",
+			a:    []string{"pkg/rule/"},
+			b:    []string{"pkg/rules/validator.go"},
+			want: false,
+		},
+		{
+			name: "directory prefix overlaps nested file",
+			a:    []string{"pkg/rule/"},
+			b:    []string{"pkg/rule/validator.go", "pkg/rule/validator_test.go"},
+			want: true,
+		},
+		{
+			name: "exact file match overlaps",
+			a:    []string{"./pkg/dag/scheduler.go"},
+			b:    []string{"pkg/dag/scheduler.go"},
+			want: true,
+		},
+		{
+			name: "root dot overlaps any non-empty write set",
+			a:    []string{"."},
+			b:    []string{"pkg/limiter/core.go"},
+			want: true,
+		},
+		{
+			name: "empty write set is disjoint",
+			a:    nil,
+			b:    []string{"pkg/limiter/"},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, WriteSetsOverlap(tt.a, tt.b))
+			require.Equal(t, tt.want, WriteSetsOverlap(tt.b, tt.a), "overlap must be symmetric")
+		})
+	}
+}
+
+func TestTopoSort_CycleDetection(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		bp          *Blueprint
+		wantCycle   bool
+		wantErrText string
+	}{
+		{
+			name: "self-loop returns ErrCycleDetected",
+			bp: &Blueprint{
+				Name: "self-loop",
+				Nodes: []NodeSpec{
+					{ID: "A", DependsOn: []string{"A"}},
+				},
+			},
+			wantCycle: true,
+		},
+		{
+			name: "two-node cycle returns ErrCycleDetected",
+			bp: &Blueprint{
+				Name: "two-cycle",
+				Nodes: []NodeSpec{
+					{ID: "A", DependsOn: []string{"B"}},
+					{ID: "B", DependsOn: []string{"A"}},
+				},
+			},
+			wantCycle: true,
+		},
+		{
+			name: "three-node cycle with acyclic prefix returns ErrCycleDetected",
+			bp: &Blueprint{
+				Name: "three-cycle",
+				Nodes: []NodeSpec{
+					{ID: "ROOT"},
+					{ID: "A", DependsOn: []string{"ROOT", "C"}},
+					{ID: "B", DependsOn: []string{"A"}},
+					{ID: "C", DependsOn: []string{"B"}},
+				},
+			},
+			wantCycle: true,
+		},
+		{
+			name: "unknown dependency returns validation error",
+			bp: &Blueprint{
+				Name: "missing-dep",
+				Nodes: []NodeSpec{
+					{ID: "A", DependsOn: []string{"MISSING"}},
+				},
+			},
+			wantErrText: "unknown node",
+		},
+		{
+			name: "valid diamond DAG sorts cleanly",
+			bp: &Blueprint{
+				Name: "diamond",
+				Nodes: []NodeSpec{
+					{ID: "D", DependsOn: []string{"B", "C"}},
+					{ID: "B", DependsOn: []string{"A"}},
+					{ID: "C", DependsOn: []string{"A"}},
+					{ID: "A"},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			order, err := TopoSort(tt.bp)
+			if tt.wantCycle {
+				require.Error(t, err)
+				require.True(t, errors.Is(err, ErrCycleDetected), "expected ErrCycleDetected, got %v", err)
+				return
+			}
+			if tt.wantErrText != "" {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tt.wantErrText)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, order, len(tt.bp.Nodes))
+		})
+	}
+}
+
+func TestScheduler_DisjointConcurrencyAndPrefixSerialization(t *testing.T) {
+	t.Parallel()
+
+	bp, err := LoadBlueprint(filepath.Join("..", "..", "examples", "BLUEPRINT.yaml"))
+	require.NoError(t, err)
+
+	var (
+		mu              sync.Mutex
+		active          = make(map[string]NodeSpec)
+		completed       = make(map[string]bool)
+		n1AndN2Overlap  bool
+		n2AndN3Conflict bool
+		n4DepsSatisfied bool
+	)
+
+	// Rendezvous barrier so N1 and N2 deterministically prove concurrent execution.
+	n1Ready := make(chan struct{})
+	n2Ready := make(chan struct{})
+
+	scheduler := NewScheduler(Options{
+		MaxConcurrency: 3,
+		Runner: func(ctx context.Context, node NodeSpec) (string, error) {
+			mu.Lock()
+			// Assert Invariant I2 against every currently running peer.
+			for _, peer := range active {
+				if WriteSetsOverlap(node.WriteSet, peer.WriteSet) {
+					n2AndN3Conflict = true
+				}
+			}
+			if node.ID == "N4_LIMITER_CORE" {
+				n4DepsSatisfied = completed["N1_REDIS_STORE"] && completed["N2_RULE_PARSER"]
+			}
+			active[node.ID] = node
+			if _, ok1 := active["N1_REDIS_STORE"]; ok1 {
+				if _, ok2 := active["N2_RULE_PARSER"]; ok2 {
+					n1AndN2Overlap = true
+				}
+			}
+			mu.Unlock()
+
+			switch node.ID {
+			case "N1_REDIS_STORE":
+				close(n1Ready)
+				select {
+				case <-n2Ready:
+				case <-time.After(2 * time.Second):
+				}
+			case "N2_RULE_PARSER":
+				close(n2Ready)
+				select {
+				case <-n1Ready:
+				case <-time.After(2 * time.Second):
+				}
+			default:
+				time.Sleep(15 * time.Millisecond)
+			}
+
+			mu.Lock()
+			if _, ok1 := active["N1_REDIS_STORE"]; ok1 {
+				if _, ok2 := active["N2_RULE_PARSER"]; ok2 {
+					n1AndN2Overlap = true
+				}
+			}
+			delete(active, node.ID)
+			completed[node.ID] = true
+			mu.Unlock()
+			return "ok", nil
+		},
+	})
+
+	res, err := scheduler.Run(context.Background(), bp)
+	require.NoError(t, err)
+	require.Len(t, res.Nodes, 4)
+	require.False(t, n2AndN3Conflict, "Invariant I2 violated: overlapping write_set nodes ran concurrently")
+	require.True(t, n1AndN2Overlap, "disjoint nodes N1 and N2 should execute concurrently")
+	require.True(t, n4DepsSatisfied, "N4 must only start after N1 and N2 complete")
+	require.GreaterOrEqual(t, res.MaxObservedConcurrency, 2)
+}
+
+func TestScheduler_WorktreeExecutionAndAutoMerge(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.Walk(parent, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			if info.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			} else {
+				_ = os.Chmod(path, 0o644)
+			}
+			return nil
+		})
+	})
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test User")
+	gitRun("config", "core.autocrlf", "false")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# dag repo\n"), 0o644))
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "initial commit")
+
+	var cmdA, cmdB, cmdC string
+	if runtime.GOOS == "windows" {
+		cmdA = "mkdir pkg\\a && echo a > pkg\\a\\a.txt"
+		cmdB = "mkdir pkg\\b && echo b > pkg\\b\\b.txt"
+		cmdC = "dir pkg\\a\\a.txt >nul && dir pkg\\b\\b.txt >nul && mkdir pkg\\c && echo c > pkg\\c\\c.txt"
+	} else {
+		cmdA = "mkdir -p pkg/a && echo a > pkg/a/a.txt"
+		cmdB = "mkdir -p pkg/b && echo b > pkg/b/b.txt"
+		cmdC = "test -f pkg/a/a.txt && test -f pkg/b/b.txt && mkdir -p pkg/c && echo c > pkg/c/c.txt"
+	}
+
+	bp := &Blueprint{
+		Version:        "1",
+		Name:           "worktree-dag",
+		MaxConcurrency: 2,
+		Nodes: []NodeSpec{
+			{ID: "N1_A", WriteSet: []string{"pkg/a/"}, GateCmd: cmdA},
+			{ID: "N2_B", WriteSet: []string{"pkg/b/"}, GateCmd: cmdB},
+			{ID: "N3_C", DependsOn: []string{"N1_A", "N2_B"}, WriteSet: []string{"pkg/c/"}, GateCmd: cmdC},
+		},
+	}
+
+	scheduler := NewScheduler(Options{RootDir: repo})
+	res, err := scheduler.Run(context.Background(), bp)
+	require.NoError(t, err)
+	require.Len(t, res.Nodes, 3)
+
+	require.FileExists(t, filepath.Join(repo, "pkg", "a", "a.txt"))
+	require.FileExists(t, filepath.Join(repo, "pkg", "b", "b.txt"))
+	require.FileExists(t, filepath.Join(repo, "pkg", "c", "c.txt"))
+}
