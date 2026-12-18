@@ -13,7 +13,7 @@ var doctorJSON bool
 var doctorCmd = &cobra.Command{
 	Use:   "doctor",
 	Short: "Check git, repository status, and .loop/config.yaml health",
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: logged(func(cmd *cobra.Command, args []string) error {
 		rep := gate.RunDoctor(cmd.Context(), workingDir())
 
 		if doctorJSON {
@@ -35,7 +35,7 @@ var doctorCmd = &cobra.Command{
 
 			fmt.Println()
 			if rep.ConfigOK {
-				fmt.Printf("[PASS] config loaded (max_rounds=%d, test_cmd=%q)\n", rep.MaxRounds, rep.TestCmd)
+				fmt.Printf("[PASS] config loaded (max_rounds=%d, stage_commands=%q)\n", rep.MaxRounds, rep.TestCmd)
 				fmt.Println()
 				if rep.RequiredDocsOK {
 					fmt.Println("[PASS] pre-loop required_docs ready")
@@ -46,13 +46,10 @@ var doctorCmd = &cobra.Command{
 				fmt.Printf("[FAIL] config: %s\n", rep.ConfigError)
 			}
 
-			if rep.TestCmdBinary != "" {
-				fmt.Println()
-				if rep.TestCmdExecutable {
-					fmt.Printf("[PASS] test_cmd executable %q found\n", rep.TestCmdBinary)
-				} else {
-					fmt.Printf("[FAIL] test_cmd executable %q not found: %s\n", rep.TestCmdBinary, rep.TestCmdError)
-				}
+			if rep.TestCmdError != "" {
+				fmt.Printf("[FAIL] stage commands: %s\n", rep.TestCmdError)
+			} else if rep.TestCmdExecutable {
+				fmt.Printf("[PASS] stage executables found: %s\n", rep.TestCmdBinary)
 			}
 		}
 
@@ -60,7 +57,7 @@ var doctorCmd = &cobra.Command{
 			return fmt.Errorf("doctor checks failed")
 		}
 		return nil
-	},
+	}),
 }
 
 func init() {

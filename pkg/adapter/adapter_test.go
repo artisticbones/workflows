@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,10 @@ func TestHelperProcess(t *testing.T) {
 		return
 	}
 	switch args[0] {
+	case "looper-audit":
+		_, _ = fmt.Fprint(os.Stdout, `{"has_high_risk":true,"findings":[]}`)
+		_, _ = fmt.Fprint(os.Stderr, `{"findings":[]}`)
+		os.Exit(0)
 	case "looper-echo-stdin":
 		if _, err := io.Copy(os.Stdout, os.Stdin); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
@@ -55,6 +60,19 @@ func TestHelperProcess(t *testing.T) {
 	}
 }
 
+func TestAuditDoesNotMixDiagnosticsIntoVerdict(t *testing.T) {
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	cfg := config.DefaultConfig()
+	cfg.Agents.AuditCommands["fixture"] = []string{exe, "-test.run=^TestHelperProcess$", "--", "looper-audit"}
+	dir := t.TempDir()
+	prompt := filepath.Join(dir, "prompt.md")
+	require.NoError(t, os.WriteFile(prompt, []byte("audit"), 0600))
+	out, err := NewRunner(cfg).ExecuteAudit(t.Context(), "fixture", dir, prompt)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"has_high_risk":true,"findings":[]}`, out)
+}
+
 func TestRunner_StdinAndPlaceholderPromptDelivery(t *testing.T) {
 	t.Parallel()
 
@@ -78,6 +96,7 @@ func TestRunner_StdinAndPlaceholderPromptDelivery(t *testing.T) {
 	cfg.Gates.TimeoutSec = 1
 	cfg.Agents.TimeoutSec = 10
 	cfg.Agents.Commands["stdin-agent"] = readStdinCmd
+	cfg.Agents.Commands["dir-agent"] = append(slices.Clone(readStdinCmd), "{{WORKDIR}}")
 	cfg.Agents.Commands["inline-agent"] = echoPromptCmd
 	cfg.Agents.Commands["file-agent"] = echoPromptFileCmd
 	cfg.Agents.AuditCommands["stdin-audit"] = readStdinCmd
@@ -91,6 +110,7 @@ func TestRunner_StdinAndPlaceholderPromptDelivery(t *testing.T) {
 		promptFile   string
 		wantContains []string
 	}{
+		{name: "workdir alone keeps stdin", agent: "dir-agent", promptFile: smallPromptFile, wantContains: []string{"hello-inline"}},
 		{
 			name:         "ExecuteAudit delivers 40KB prompt over stdin",
 			isAudit:      true,
@@ -162,24 +182,17 @@ func TestRunner_UsesAgentsTimeoutIndependentOfGatesTimeout(t *testing.T) {
 	require.Contains(t, err.Error(), "timed out after 1s")
 }
 
-func TestRunner_CodexUsesPositionalPromptAndWorkdir(t *testing.T) {
+func TestCodexTemplates(t *testing.T) {
 	t.Parallel()
-
-	dir := t.TempDir()
 	cfg := config.DefaultConfig()
-	args := codexCommandArgs(cfg, "agents.commands", dir, "codex prompt", []string{"codex"})
-	require.Equal(t, []string{"codex", "exec", "--approve-for-me", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", dir, "codex prompt"}, args)
-}
-
-func TestRunner_CodexCanUseDangerousBypassFlag(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	cfg := config.DefaultConfig()
+	require.Equal(t, cfg.Agents.Commands["codex"], codexTemplate(cfg, false, []string{"codex"}))
+	require.Equal(t, cfg.Agents.Commands["codex"], codexTemplate(cfg, false, cfg.Agents.Commands["codex"]))
 	cfg.Agents.CodexDangerouslyBypassSandbox = true
-	args := codexCommandArgs(cfg, "agents.commands", dir, "prompt", []string{"codex"})
-	require.Contains(t, args, "--dangerously-bypass-approvals-and-sandbox")
-	require.NotContains(t, args, "--approve-for-me")
+	legacy := []string{"codex.exe", "exec", "--full-auto", "--model", "example", "--profile", "dev", "-C", "{{WORKDIR}}", "{{PROMPT}}"}
+	args := codexTemplate(cfg, false, legacy)
+	require.Equal(t, []string{"codex.exe", "exec", "--dangerously-bypass-approvals-and-sandbox", "--model", "example", "--profile", "dev", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}"}, args)
+	audit := codexTemplate(cfg, true, []string{"codex", "exec", "--sandbox=workspace-write", "--dangerously-bypass-approvals-and-sandbox"})
+	require.Equal(t, cfg.Agents.AuditCommands["codex"], audit)
 }
 
 func TestRunner_AttachesOutputTailToNonZeroExit(t *testing.T) {

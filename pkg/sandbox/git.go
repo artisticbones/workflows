@@ -14,7 +14,11 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/go-kit/log/level"
+
+	"github.com/artisticbones/workflows/internal/runlog"
 	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 // GitManager manages Git Worktree sandboxes and protected-file anti-cheat rollbacks using git CLI commands.
@@ -31,6 +35,21 @@ func NewGitManager(rootDir string) *GitManager {
 // BranchName returns loop/<task>.
 func BranchName(taskName string) string {
 	return "loop/" + taskName
+}
+
+// CheckBaseBranch verifies the requested integration branch without switching the caller's checkout.
+func (m *GitManager) CheckBaseBranch(ctx context.Context, base string) error {
+	if base == "" {
+		return nil
+	}
+	branch, err := runGit(ctx, m.RootDir, "branch", "--show-current")
+	if err != nil {
+		return err
+	}
+	if current := strings.TrimSpace(branch); current != base {
+		return fmt.Errorf("blueprint base_branch %q does not match current branch %q", base, current)
+	}
+	return nil
 }
 
 const initialSnapshot = "loop: initial snapshot"
@@ -96,7 +115,9 @@ func (m *GitManager) create(ctx context.Context, taskName string, dag bool) (str
 
 // Checkpoint commits all current changes in worktreePath while excluding .loop/state/.
 func (m *GitManager) Checkpoint(ctx context.Context, worktreePath, msg string) error {
-	excludeArg := ":(exclude)" + config.LoopDirName + "/state"
+	// A literal prefix naming an ignored directory makes git add fail, even
+	// on an exclusion. Start with a wildcard so Git only filters matches.
+	excludeArg := ":(exclude,glob)**/" + config.LoopDirName + "/state/**"
 	if _, err := runGit(ctx, worktreePath, "add", "-A", "--", ".", excludeArg); err != nil {
 		return fmt.Errorf("git add: %w", err)
 	}
@@ -245,8 +266,20 @@ func (m *GitManager) GuardProtected(ctx context.Context, worktreePath string, pa
 	return violated, nil
 }
 
+// CheckVerifiedHead rejects stale or missing verification evidence.
+func (m *GitManager) CheckVerifiedHead(ctx context.Context, dir, verified string) error {
+	head, err := m.HeadCommit(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if verified == "" || verified != head {
+		return fmt.Errorf("merge blocked: current HEAD has not passed verification")
+	}
+	return nil
+}
+
 // Cleanup optionally merges loop/<task> into the current branch, removes the worktree, and deletes the branch.
-func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force bool) error {
+func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force bool) (result error) {
 	wtPath, err := m.FindWorktree(ctx, taskName)
 	if err != nil {
 		return err
@@ -255,16 +288,49 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 		return fmt.Errorf("no registered worktree for %s", BranchName(taskName))
 	}
 	branch := BranchName(taskName)
+	logger := runlog.From(ctx)
+	if err := excludeDir(ctx, m.RootDir, config.LoopDirName+"/state"); err != nil {
+		return fmt.Errorf("exclude evidence from Git, worktree preserved at %s: %w", wtPath, err)
+	}
+	var verified string
+	if merge {
+		ev, err := state.Load(wtPath, taskName)
+		if err != nil {
+			return err
+		}
+		verified = ev.VerifiedCommit
+		if err := m.CheckVerifiedHead(ctx, wtPath, verified); err != nil {
+			return err
+		}
+		status, err := runGit(ctx, wtPath, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+		if err != nil {
+			return err
+		}
+		if status != "" {
+			return fmt.Errorf("merge blocked: uncommitted changes in worktree %s", wtPath)
+		}
+	}
+	archive, err := state.Archive(m.RootDir, wtPath, taskName)
+	if err != nil {
+		return fmt.Errorf("archive evidence, worktree preserved at %s: %w", wtPath, err)
+	}
+	merged := false
+	if archive != "" {
+		_ = level.Info(logger).Log("msg", "evidence archived", "task", taskName, "path", archive)
+		defer func() {
+			outcome := map[string]bool{"merge_requested": merge, "merged": merged, "cleanup_succeeded": result == nil}
+			if err := state.SaveJSON(filepath.Join(archive, "cleanup.json"), outcome); err != nil {
+				result = errors.Join(result, fmt.Errorf("record cleanup outcome in %s: %w", archive, err))
+			}
+		}()
+	}
 
 	if merge {
-		if _, err := runGit(ctx, m.RootDir, "merge", "--no-ff", branch, "-m", "Merge "+branch); err != nil {
+		_ = level.Info(logger).Log("msg", "merging worktree", "branch", branch)
+		if _, err := runGit(ctx, m.RootDir, "merge", "--no-ff", verified, "-m", "Merge "+branch); err != nil {
 			return fmt.Errorf("merge branch %s: %w", branch, err)
 		}
-
-		stateDir := filepath.Join(wtPath, config.LoopDirName, "state")
-		if err := os.RemoveAll(stateDir); err != nil {
-			return fmt.Errorf("remove worktree state dir %s: %w", stateDir, err)
-		}
+		merged = true
 	}
 	args := []string{"worktree", "remove"}
 	if force {
@@ -286,6 +352,7 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 	if _, err := runGit(ctx, m.RootDir, "branch", delFlag, branch); err != nil {
 		return fmt.Errorf("delete branch %s: %w", branch, err)
 	}
+	_ = level.Info(logger).Log("msg", "worktree cleaned", "branch", branch, "merged", merged)
 	return nil
 }
 

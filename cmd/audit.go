@@ -20,7 +20,7 @@ var (
 var auditCmd = &cobra.Command{
 	Use:   "audit",
 	Short: "Aggregate AGENTS.md, SKILL.md, SPEC.md, and config.yaml for read-only Agent CLI semantic conflict review",
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: logged(func(cmd *cobra.Command, args []string) error {
 		rep, err := audit.Run(cmd.Context(), workingDir(), audit.Options{
 			AgentName:           auditAgent,
 			ExtraSkills:         auditSkills,
@@ -57,7 +57,7 @@ var auditCmd = &cobra.Command{
 			return fmt.Errorf("high-severity prompt/command conflicts detected")
 		}
 		return nil
-	},
+	}),
 }
 
 func init() {

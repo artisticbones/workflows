@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/artisticbones/workflows/internal/runlog"
 	"github.com/artisticbones/workflows/pkg/adapter"
 	"github.com/artisticbones/workflows/pkg/config"
 )
@@ -96,7 +97,12 @@ func Run(ctx context.Context, rootDir string, opts Options) (*Report, error) {
 		return nil, fmt.Errorf("close audit prompt: %w", err)
 	}
 
+	if opts.AgentName == "" {
+		opts.AgentName = cfg.Agents.Default
+	}
+	finish := runlog.Start(ctx, "audit agent", "agent", opts.AgentName, "assets", len(scanned))
 	out, err := adapter.NewRunner(cfg).ExecuteAudit(ctx, opts.AgentName, tmpDir, promptFile)
+	finish(err)
 	if err != nil {
 		return nil, fmt.Errorf("execute audit agent: %w", err)
 	}

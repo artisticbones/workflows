@@ -68,18 +68,12 @@ func tryParseVerdictJSON(s string) (*agentVerdict, bool) {
 	if err := dec.Decode(&raw); err != nil {
 		return nil, false
 	}
-	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &keys); err != nil {
+	var fields struct {
+		HasHighRisk *bool      `json:"has_high_risk"`
+		Findings    *[]Finding `json:"findings"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil || fields.HasHighRisk == nil || fields.Findings == nil {
 		return nil, false
 	}
-	_, hasRisk := keys["has_high_risk"]
-	_, hasFindings := keys["findings"]
-	if !hasRisk && !hasFindings {
-		return nil, false
-	}
-	var verdict agentVerdict
-	if err := json.Unmarshal(raw, &verdict); err != nil {
-		return nil, false
-	}
-	return &verdict, true
+	return &agentVerdict{HasHighRisk: *fields.HasHighRisk, Findings: *fields.Findings}, true
 }

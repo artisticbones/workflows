@@ -16,8 +16,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/artisticbones/workflows/pkg/audit"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/loop"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 func TestNewServer_RegistersToolsAndPrompts(t *testing.T) {
@@ -180,6 +182,7 @@ func TestLoopVerify_ExposesBreakerStateAndKeepsStdoutClean(t *testing.T) {
 
 	var lastResp struct {
 		Decision        string `json:"decision"`
+		Advice          string `json:"actionable_advice"`
 		CurrentPhase    string `json:"current_phase"`
 		PhaseTransition string `json:"phase_transition"`
 		CircuitStatus   string `json:"circuit_status"`
@@ -212,6 +215,17 @@ func TestLoopVerify_ExposesBreakerStateAndKeepsStdoutClean(t *testing.T) {
 			require.Equal(t, 3, lastResp.BreakerState.ConsecutiveSameError)
 			require.Equal(t, "STOP_CIRCUIT_BREAKER", lastResp.Decision)
 			require.Contains(t, lastResp.PhaseTransition, loop.BreakerStatusTripped)
+			require.NotContains(t, lastResp.Advice, "verify again")
+			ev, err := state.Load(dir, "mcp-breaker-task")
+			require.NoError(t, err)
+			require.Len(t, ev.History, 3)
+			require.Equal(t, lastResp.Decision, ev.History[2].Decision)
+			require.Equal(t, ev.BreakerState, ev.History[2].BreakerState)
+			entries, err := audit.LoadTrajectory(dir, "mcp-breaker-task")
+			require.NoError(t, err)
+			require.Len(t, entries, 3)
+			require.Equal(t, audit.RewardPenalty, entries[2].Reward)
+			require.FileExists(t, state.ReportPath(dir, "mcp-breaker-task"))
 		}
 	}
 

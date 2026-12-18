@@ -39,13 +39,33 @@ func StartTask(ctx context.Context, rootDir, taskName string) (string, error) {
 			return "", fmt.Errorf("checkpoint synced required docs: %w", err)
 		}
 	}
-	if err := initTaskBaselines(wtPath, taskName, cfg); err != nil {
+	if _, err := NewGateRunner(wtPath, cfg, sb).InitWorktree(ctx, taskName); err != nil {
 		return "", err
 	}
 	return wtPath, nil
 }
 
-func initTaskBaselines(workDir, taskName string, cfg *config.Config) error {
+// InitWorktree captures a newly created task before any agent can edit or commit files.
+func (r *GateRunner) InitWorktree(ctx context.Context, taskName string) (string, error) {
+	if r.Sandbox == nil {
+		return "", fmt.Errorf("task worktree required")
+	}
+	base, err := r.Sandbox.HeadCommit(ctx, r.WorkDir)
+	if err != nil {
+		return "", err
+	}
+	if err := InitTaskBaselines(r.WorkDir, taskName, r.Config); err != nil {
+		return base, err
+	}
+	return base, state.Save(r.WorkDir, taskName, &state.Evidence{TaskName: taskName, BaseCommit: base})
+}
+
+// InitTaskBaselines records the protected-file hashes and exported Go
+// signatures used by subsequent DAG or loop gate checks.
+func InitTaskBaselines(workDir, taskName string, cfg *config.Config) error {
+	if cfg == nil {
+		return fmt.Errorf("gate config is required")
+	}
 	hashes, err := ComputeProtectedHashes(workDir, cfg.Gates.EffectiveProtectedRegex())
 	if err != nil {
 		return fmt.Errorf("compute protected hashes baseline: %w", err)
@@ -61,15 +81,6 @@ func initTaskBaselines(workDir, taskName string, cfg *config.Config) error {
 		return fmt.Errorf("save exported signatures baseline: %w", err)
 	}
 	return nil
-}
-
-// InitTaskBaselines records the protected-file hashes and exported Go
-// signatures used by subsequent DAG or loop gate checks.
-func InitTaskBaselines(workDir, taskName string, cfg *config.Config) error {
-	if cfg == nil {
-		return fmt.Errorf("gate config is required")
-	}
-	return initTaskBaselines(workDir, taskName, cfg)
 }
 
 // CleanupTask enforces the final merge gate when merge is true, then cleans up the task worktree.
@@ -120,12 +131,12 @@ func CheckMergeReady(rootDir, taskName string) error {
 	if err != nil {
 		return err
 	}
-	stages := cfg.Gates.EffectiveStages()
-	if len(stages) == 0 {
-		return fmt.Errorf("merge blocked: no verification stages configured")
+	stages, err := cfg.Gates.ValidatedStages()
+	if err != nil {
+		return fmt.Errorf("merge blocked: %w", err)
 	}
 
-	workDir, _, err := resolveTaskWorkspace(context.Background(), rootDir, taskName)
+	workDir, sb, err := resolveTaskWorkspace(context.Background(), rootDir, taskName)
 	if err != nil {
 		return err
 	}
@@ -142,10 +153,7 @@ func CheckMergeReady(rootDir, taskName string) error {
 		if ok {
 			status = st.Status
 		}
-		if status == state.StagePassed {
-			continue
-		}
-		if sc.ContinueOnFail && status == state.StageRolledBack {
+		if stageAccepted(sc, status) {
 			continue
 		}
 		blocked = append(blocked, fmt.Sprintf("%s=%s", sc.Name, status))
@@ -154,6 +162,11 @@ func CheckMergeReady(rootDir, taskName string) error {
 		return fmt.Errorf("merge blocked: incomplete or failed stages (%s)", strings.Join(blocked, ", "))
 	}
 
+	if sb != nil {
+		if err := sb.CheckVerifiedHead(context.Background(), workDir, ev.VerifiedCommit); err != nil {
+			return err
+		}
+	}
 	reportPath := state.ReportPath(workDir, taskName)
 	info, err := os.Stat(reportPath)
 	if err != nil || info.IsDir() {
@@ -172,16 +185,33 @@ func VerifyTask(ctx context.Context, rootDir, taskName, stageName string) (*Veri
 	if err != nil {
 		return nil, err
 	}
+	// An unknown task may run local checks, but never owns the caller's Git checkout.
+	if workDir == rootDir {
+		sb = nil
+	}
 	return NewGateRunner(workDir, cfg, sb).VerifyStage(ctx, taskName, stageName)
 }
 
 // GenerateTaskReport generates and writes .loop/state/<task>/REPORT.md for taskName.
 func GenerateTaskReport(ctx context.Context, rootDir, taskName string) (*report.Report, error) {
-	cfg, err := config.Load(rootDir)
+	workDir, sb, err := resolveTaskWorkspace(ctx, rootDir, taskName)
 	if err != nil {
 		return nil, err
 	}
-	workDir, sb, err := resolveTaskWorkspace(ctx, rootDir, taskName)
+	if workDir == rootDir {
+		if _, statErr := os.Stat(state.EvidencePath(rootDir, taskName)); os.IsNotExist(statErr) {
+			dir, err := state.LatestArchive(rootDir, taskName)
+			if err != nil {
+				return nil, err
+			}
+			if dir != "" {
+				return report.LoadArchive(dir)
+			}
+		} else if statErr != nil {
+			return nil, statErr
+		}
+	}
+	cfg, err := config.Load(rootDir)
 	if err != nil {
 		return nil, err
 	}

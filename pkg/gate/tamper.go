@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 const protectedHashesFileName = "protected_hashes.json"
@@ -80,7 +81,7 @@ func ComputeProtectedHashes(workDir string, patterns []string) (map[string]strin
 
 // SaveProtectedHashes atomically writes the protected-file SHA-256 baseline for taskName.
 func SaveProtectedHashes(workDir, taskName string, hashes map[string]string) error {
-	return writeJSONAtomic(ProtectedHashesPath(workDir, taskName), hashes)
+	return state.SaveJSON(ProtectedHashesPath(workDir, taskName), hashes)
 }
 
 // LoadProtectedHashes reads the protected-file SHA-256 baseline for taskName, returning (nil, nil) if absent.
@@ -103,6 +104,10 @@ func LoadProtectedHashes(workDir, taskName string) (map[string]string, error) {
 // VerifyAndRestoreProtected verifies every baseline file's SHA-256 digest and automatically restores
 // any modified or deleted file via git checkout -- <file> when inside a Git repository.
 func VerifyAndRestoreProtected(ctx context.Context, workDir string, baseline map[string]string) ([]TamperViolation, error) {
+	return checkProtected(ctx, workDir, baseline, true)
+}
+
+func checkProtected(ctx context.Context, workDir string, baseline map[string]string, restore bool) ([]TamperViolation, error) {
 	if len(baseline) == 0 {
 		return nil, nil
 	}
@@ -113,7 +118,7 @@ func VerifyAndRestoreProtected(ctx context.Context, workDir string, baseline map
 	}
 	sort.Strings(files)
 
-	inGit := isGitRepo(ctx, workDir) && hasGitHead(ctx, workDir)
+	inGit := restore && isGitRepo(ctx, workDir) && hasGitHead(ctx, workDir)
 	var violations []TamperViolation
 
 	for _, rel := range files {
@@ -205,46 +210,11 @@ func hashFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func writeJSONAtomic(path string, v any) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
-	}
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal %s: %w", path, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename %s to %s: %w", tmpPath, path, err)
-	}
-	cleanup = false
-	return nil
-}
-
 func formatTamperViolations(violations []TamperViolation) string {
 	var sb strings.Builder
 	sb.WriteString("[tamper violation] protected files modified against SHA-256 baseline:\n")
 	for _, v := range violations {
-		status := "not restored (non-git workspace)"
+		status := "not restored"
 		if v.Restored {
 			status = "auto-restored via git checkout"
 		}

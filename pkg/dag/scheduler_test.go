@@ -2,6 +2,7 @@ package dag
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/gate"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 func TestLoadBlueprint_ExampleFile(t *testing.T) {
@@ -326,6 +329,37 @@ func TestScheduler_WorktreeExecutionAndAutoMerge(t *testing.T) {
 	require.FileExists(t, filepath.Join(repo, "pkg", "a", "a.txt"))
 	require.FileExists(t, filepath.Join(repo, "pkg", "b", "b.txt"))
 	require.FileExists(t, filepath.Join(repo, "pkg", "c", "c.txt"))
+	for _, node := range bp.Nodes {
+		_, ev := archivedNode(t, repo, node.ID)
+		require.Equal(t, "gate_passed", ev.Execution.Status)
+		require.Len(t, ev.Execution.ChangedFiles, 1)
+		require.Zero(t, ev.Execution.Attempts)
+	}
+	for _, args := range [][]string{{"status", "--porcelain"}, {"ls-files", ".loop/state"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err)
+		require.Empty(t, string(out))
+	}
+}
+
+func archivedNode(t *testing.T, repo, node string) (string, *state.Evidence) {
+	t.Helper()
+	task := "dag-" + node
+	dir, err := state.LatestArchive(repo, task)
+	require.NoError(t, err)
+	require.NotEmpty(t, dir)
+	require.FileExists(t, filepath.Join(dir, "cleanup.json"))
+	require.FileExists(t, filepath.Join(dir, "REPORT.md"))
+	require.NoDirExists(t, filepath.Join(repo, ".loop", "worktrees", task))
+	raw, err := os.ReadFile(filepath.Join(dir, "evidence.json"))
+	require.NoError(t, err)
+	var ev state.Evidence
+	require.NoError(t, json.Unmarshal(raw, &ev))
+	require.NotNil(t, ev.Execution)
+	require.Equal(t, task, ev.TaskName)
+	return dir, &ev
 }
 
 type recordingAgent struct {
@@ -400,6 +434,16 @@ func TestScheduler_AgentLoopUsesUnifiedGate(t *testing.T) {
 	require.Contains(t, agent.prompt, "fixed.txt")
 	require.Contains(t, agent.prompt, gateCmd)
 	require.FileExists(t, filepath.Join(repo, "fixed.txt"))
+	dir, ev := archivedNode(t, repo, "N1_AGENT")
+	for _, file := range []string{"trajectory.jsonl", "ast_signatures.json", "protected_hashes.json", "prompt_1.md"} {
+		require.FileExists(t, filepath.Join(dir, file))
+	}
+	require.Equal(t, []string{"fixed.txt"}, ev.Execution.ChangedFiles)
+	require.Equal(t, 1, ev.Execution.Attempts)
+	rep, err := gate.GenerateTaskReport(t.Context(), repo, "dag-N1_AGENT")
+	require.NoError(t, err)
+	require.Equal(t, 100, rep.CompletionRate)
+	require.Equal(t, filepath.Join(dir, "REPORT.md"), rep.ReportFile)
 }
 
 func TestScheduler_CircuitBreakerTripsAfterRepeatedGateFailures(t *testing.T) {
@@ -426,7 +470,9 @@ func TestScheduler_CircuitBreakerTripsAfterRepeatedGateFailures(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		gateCmd = "echo repeated-error; exit 1"
 	}
-	agent := &recordingAgent{}
+	agent := &recordingAgent{write: func(dir string) error {
+		return os.WriteFile(filepath.Join(dir, "README.md"), []byte("working"), 0644)
+	}}
 	_, err := NewScheduler(Options{
 		RootDir:     repo,
 		Config:      config.DefaultConfig(),
@@ -443,4 +489,14 @@ func TestScheduler_CircuitBreakerTripsAfterRepeatedGateFailures(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "circuit breaker tripped")
 	require.Equal(t, 3, agent.calls)
+	_, ev := archivedNode(t, repo, "N1_BREAKER")
+	require.Equal(t, "failed", ev.Execution.Status)
+	require.True(t, ev.BreakerState.Tripped)
+	require.Len(t, ev.History, 3)
+	require.Equal(t, "STOP_CIRCUIT_BREAKER", ev.History[2].Decision)
+	for i, h := range ev.History {
+		require.Equal(t, "command", h.FailureKind)
+		require.NotNil(t, h.BreakerState)
+		require.Equal(t, i+1, h.BreakerState.ConsecutiveSameError)
+	}
 }

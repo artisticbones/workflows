@@ -25,15 +25,17 @@ const (
 
 // RoundRecord captures the deterministic evidence of a single verification round.
 type RoundRecord struct {
-	Stage         string   `json:"stage,omitempty"`
-	Round         int      `json:"round"`
-	Decision      string   `json:"decision"`
-	Passed        bool     `json:"passed"`
-	FailureCount  int      `json:"failure_count"`
-	ErrorHash     string   `json:"error_hash"`
-	TouchedFiles  []string `json:"touched_files,omitempty"`
-	ViolatedFiles []string `json:"violated_files,omitempty"`
-	RolledBack    bool     `json:"rolled_back,omitempty"`
+	Stage         string        `json:"stage,omitempty"`
+	Round         int           `json:"round"`
+	Decision      string        `json:"decision"`
+	Passed        bool          `json:"passed"`
+	FailureCount  int           `json:"failure_count"`
+	ErrorHash     string        `json:"error_hash"`
+	TouchedFiles  []string      `json:"touched_files,omitempty"`
+	ViolatedFiles []string      `json:"violated_files,omitempty"`
+	RolledBack    bool          `json:"rolled_back,omitempty"`
+	FailureKind   string        `json:"failure_kind,omitempty"`
+	BreakerState  *BreakerState `json:"breaker_state,omitempty"`
 }
 
 // StageState tracks verification progress, patch-loop history, and rollback context for one stage.
@@ -44,7 +46,6 @@ type StageState struct {
 	Round            int         `json:"round"`
 	BestFailureCount int         `json:"best_failure_count"`
 	ErrorHashes      []string    `json:"error_hashes,omitempty"`
-	LastTouchedFiles []string    `json:"last_touched_files,omitempty"`
 	AllTouchedFiles  []string    `json:"all_touched_files,omitempty"`
 	RollbackReason   string      `json:"rollback_reason,omitempty"`
 	LastErrorTail    string      `json:"last_error_tail,omitempty"`
@@ -70,9 +71,24 @@ type BreakerState struct {
 	RecentFingerprints     []string `json:"recent_fingerprints,omitempty"`
 }
 
+// Execution describes the DAG worker, including attempts that never reached a gate.
+type Execution struct {
+	Blueprint    string   `json:"blueprint,omitempty"`
+	WriteSet     []string `json:"write_set,omitempty"`
+	FailurePhase string   `json:"failure_phase,omitempty"`
+	Agent        string   `json:"agent,omitempty"`
+	Attempts     int      `json:"attempts"`
+	StartedAt    string   `json:"started_at"`
+	FinishedAt   string   `json:"finished_at,omitempty"`
+	Status       string   `json:"status"`
+	ChangedFiles []string `json:"changed_files"`
+}
+
 // Evidence stores cross-round and multi-stage verification state for a task.
 type Evidence struct {
 	TaskName          string                 `json:"task_name"`
+	Execution         *Execution             `json:"execution,omitempty"`
+	VerifiedCommit    string                 `json:"verified_commit,omitempty"`
 	BaseCommit        string                 `json:"base_commit,omitempty"`
 	CurrentStageIndex int                    `json:"current_stage_index"`
 	CurrentRound      int                    `json:"current_round"`
@@ -82,6 +98,14 @@ type Evidence struct {
 	PendingResume     *ResumeState           `json:"pending_resume,omitempty"`
 	Stages            map[string]*StageState `json:"stages,omitempty"`
 	History           []RoundRecord          `json:"history"`
+}
+
+// RecordBreaker snapshots the counters before the next successful round resets them.
+func (e *Evidence) RecordBreaker(bs BreakerState) {
+	e.BreakerState = &bs
+	if n := len(e.History); n > 0 {
+		e.History[n-1].BreakerState = &bs
+	}
 }
 
 // Stage returns or initializes the StageState for stageName.
@@ -155,12 +179,16 @@ func Load(rootDir, taskName string) (*Evidence, error) {
 // Save atomically persists evidence to .loop/state/<task>/evidence.json
 // using a temp file in the target directory followed by os.Rename (Invariant I3).
 func Save(rootDir, taskName string, ev *Evidence) error {
-	p := EvidencePath(rootDir, taskName)
+	return SaveJSON(EvidencePath(rootDir, taskName), ev)
+}
+
+// SaveJSON publishes a complete JSON file by renaming a synced temporary file.
+func SaveJSON(p string, dataSource any) error {
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir state dir: %w", err)
 	}
-	data, err := json.MarshalIndent(ev, "", "  ")
+	data, err := json.MarshalIndent(dataSource, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal evidence: %w", err)
 	}

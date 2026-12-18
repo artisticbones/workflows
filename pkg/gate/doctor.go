@@ -2,6 +2,7 @@ package gate
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,7 @@ func (r *DoctorReport) Healthy() bool {
 	if !r.GitOK || !r.ConfigOK {
 		return false
 	}
-	if r.TestCmdBinary != "" && !r.TestCmdExecutable {
+	if r.TestCmdError != "" || (r.TestCmdBinary != "" && !r.TestCmdExecutable) {
 		return false
 	}
 	return true
@@ -59,18 +60,26 @@ func RunDoctor(ctx context.Context, rootDir string) *DoctorReport {
 		rep.ConfigError = err.Error()
 		return rep
 	}
+	stages, err := cfg.Gates.ValidatedStages()
+	if err != nil {
+		rep.ConfigError = err.Error()
+		return rep
+	}
 	rep.ConfigOK = true
-	rep.TestCmd = cfg.Gates.TestCmd
 	rep.MaxRounds = cfg.CircuitBreaker.MaxRounds
-
-	if bin := extractCommandBinary(cfg.Gates.TestCmd); bin != "" {
-		rep.TestCmdBinary = bin
+	var commands, binaries, problems []string
+	for _, stage := range stages {
+		bin := extractCommandBinary(stage.Cmd)
+		commands = append(commands, stage.Cmd)
+		binaries = append(binaries, bin)
 		if err := checkExecutable(rootDir, bin); err != nil {
-			rep.TestCmdError = err.Error()
-		} else {
-			rep.TestCmdExecutable = true
+			problems = append(problems, fmt.Sprintf("%s: %v", stage.Name, err))
 		}
 	}
+	rep.TestCmd = strings.Join(commands, " | ")
+	rep.TestCmdBinary = strings.Join(binaries, ", ")
+	rep.TestCmdError = strings.Join(problems, "; ")
+	rep.TestCmdExecutable = len(problems) == 0
 	if err := cfg.Gates.ValidateRequiredDocs(rootDir); err != nil {
 		rep.RequiredDocsError = err.Error()
 	} else {

@@ -268,6 +268,29 @@ func TestGateRunner_EmptyTestRunGuardAndAllowEmpty(t *testing.T) {
 	require.Equal(t, DecisionPass, res2.Decision)
 }
 
+func TestHardStopPrecedesOptionalStageAdvance(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seedRequiredDocs(t, dir)
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.CircuitBreaker.StopOnSameError = false
+	cfg.CircuitBreaker.MaxRounds = 3
+	cfg.Gates.Stages = []config.StageConfig{
+		{Name: "mock", Cmd: failCmd("same"), ContinueOnFail: true},
+		{Name: "unit", Cmd: okCmd()},
+	}
+	r := NewGateRunner(dir, cfg, nil)
+	for i, decision := range []Decision{DecisionRetry, DecisionRetry, DecisionStopCircuitBreaker} {
+		res, err := r.Verify(t.Context(), "optional")
+		require.NoError(t, err)
+		require.Equal(t, decision, res.Decision)
+		require.Equal(t, "mock", res.CurrentPhase)
+		require.Empty(t, res.NextStage)
+		require.Equal(t, i+1, res.BreakerState.ConsecutiveSameError)
+	}
+}
+
 func TestCheckMergeReady(t *testing.T) {
 	t.Parallel()
 

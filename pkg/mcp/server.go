@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	stdlog "log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -15,18 +17,14 @@ import (
 
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/gate"
-	"github.com/artisticbones/workflows/pkg/loop"
 	"github.com/artisticbones/workflows/pkg/sandbox"
-	"github.com/artisticbones/workflows/pkg/state"
 )
 
 // verifyToolResponse wraps gate.VerifyResult with circuit-breaker status and phase handoff hints.
 type verifyToolResponse struct {
 	*gate.VerifyResult
-	CurrentPhase    string              `json:"current_phase,omitempty"`
-	PhaseTransition string              `json:"phase_transition,omitempty"`
-	CircuitStatus   string              `json:"circuit_status"`
-	BreakerState    *state.BreakerState `json:"breaker_state,omitempty"`
+	PhaseTransition string `json:"phase_transition,omitempty"`
+	CircuitStatus   string `json:"circuit_status"`
 }
 
 // ServerInfo describes registered tools and prompts for inspection and testing.
@@ -64,7 +62,6 @@ func NewServer(rootDir string) *ServerInfo {
 			}
 			return handler(ctx, req, dir)
 		})
-		info.Tools = append(info.Tools, tool.Name)
 	}
 
 	// 1. loop_doctor
@@ -93,11 +90,11 @@ func NewServer(rootDir string) *ServerInfo {
 		if err != nil {
 			return mcplib.NewToolResultError(fmt.Sprintf("verify failed: %v", err)), nil
 		}
-		resp, err := buildVerifyToolResponse(ctx, rootDir, taskName, res)
-		if err != nil {
-			return mcplib.NewToolResultError(fmt.Sprintf("update breaker state: %v", err)), nil
-		}
-		return jsonToolResult(resp), nil
+		return jsonToolResult(verifyToolResponse{
+			VerifyResult:    res,
+			CircuitStatus:   res.BreakerState.Status,
+			PhaseTransition: formatPhaseTransition(res),
+		}), nil
 	})
 
 	// 3. loop_report
@@ -195,7 +192,8 @@ func NewServer(rootDir string) *ServerInfo {
 			},
 		), nil
 	})
-	info.Prompts = append(info.Prompts, "loop_workflow")
+	info.Tools = slices.Sorted(maps.Keys(s.ListTools()))
+	info.Prompts = slices.Sorted(maps.Keys(s.ListPrompts()))
 
 	return info
 }
@@ -210,62 +208,9 @@ func ServeStdio(rootDir string) error {
 	)
 }
 
-func resolveWorkDir(ctx context.Context, rootDir, taskName string) string {
-	gm := sandbox.NewGitManager(rootDir)
-	if wt, err := gm.FindWorktree(ctx, taskName); err == nil && wt != "" {
-		return wt
-	}
-	return rootDir
-}
-
-func buildVerifyToolResponse(ctx context.Context, rootDir, taskName string, res *gate.VerifyResult) (*verifyToolResponse, error) {
-	workDir := resolveWorkDir(ctx, rootDir, taskName)
-	ev, err := state.Load(workDir, taskName)
-	if err != nil {
-		return nil, err
-	}
-
-	cb := loop.NewCircuitBreakerFromState(ev.BreakerState)
-	bState := cb.Record(res.ErrorTail, len(res.ViolatedFiles) > 0, res.Passed)
-
-	resCopy := *res
-	if bState.Tripped && resCopy.Decision == gate.DecisionRetry {
-		resCopy.Decision = gate.DecisionStopCircuitBreaker
-		if resCopy.ActionableAdvice == "" {
-			resCopy.ActionableAdvice = bState.Reason
-		} else {
-			resCopy.ActionableAdvice = resCopy.ActionableAdvice + "\n" + bState.Reason
-		}
-	}
-
-	currentPhase := resCopy.Stage
-	if (resCopy.Decision == gate.DecisionStagePassed || resCopy.Decision == gate.DecisionStageRolledBack) && resCopy.NextStage != "" {
-		currentPhase = resCopy.NextStage
-	}
-	ev.BreakerState = &bState
-	if currentPhase != "" {
-		ev.CurrentPhase = currentPhase
-	}
-	if err := state.Save(workDir, taskName, ev); err != nil {
-		return nil, err
-	}
-
-	circuitStatus := bState.Status
-	if circuitStatus == "" {
-		circuitStatus = loop.BreakerStatusOK
-	}
-	return &verifyToolResponse{
-		VerifyResult:    &resCopy,
-		CurrentPhase:    currentPhase,
-		PhaseTransition: formatPhaseTransition(&resCopy, bState),
-		CircuitStatus:   circuitStatus,
-		BreakerState:    &bState,
-	}, nil
-}
-
-func formatPhaseTransition(res *gate.VerifyResult, bState state.BreakerState) string {
-	if bState.Tripped {
-		return fmt.Sprintf("HALT_PHASE: %s (%s); stop retrying and call loop_report", res.Stage, loop.BreakerStatusTripped)
+func formatPhaseTransition(res *gate.VerifyResult) string {
+	if res.BreakerState.Tripped {
+		return fmt.Sprintf("HALT_PHASE: %s (%s); stop retrying and call loop_report", res.Stage, res.BreakerState.Status)
 	}
 	switch res.Decision {
 	case gate.DecisionPass:

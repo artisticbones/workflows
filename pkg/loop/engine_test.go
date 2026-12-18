@@ -92,6 +92,49 @@ func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 	require.NoError(t, gate.CheckMergeReady(repo, "green-task"))
 	require.NoError(t, gate.CleanupTask(t.Context(), repo, "green-task", true, false))
 	require.NoDirExists(t, dir)
+	archive, err := state.LatestArchive(repo, "green-task")
+	require.NoError(t, err)
+	require.FileExists(t, filepath.Join(archive, "evidence.json"))
+	rep, err := gate.GenerateTaskReport(t.Context(), repo, "green-task")
+	require.NoError(t, err)
+	require.Equal(t, 100, rep.CompletionRate)
+	require.Equal(t, filepath.Join(archive, "REPORT.md"), rep.ReportFile)
+}
+
+func TestRunArchivesSeparatePromptsAcrossStages(t *testing.T) {
+	t.Parallel()
+	repo, git := initTestGitRepo(t)
+	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+	seedRequiredDocs(t, repo)
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	forStage := func(name string) config.StageConfig {
+		cmd := "test -f " + name
+		if runtime.GOOS == "windows" {
+			cmd = "if not exist " + name + " exit /b 1"
+		}
+		return config.StageConfig{Name: name, Cmd: cmd}
+	}
+	cfg.Gates.Stages = []config.StageConfig{forStage("first"), forStage("second")}
+	cfg.Agents.Commands["fake"] = []string{"sh", "-c", "if [ -f first ]; then touch second; else touch first; fi"}
+	if runtime.GOOS == "windows" {
+		cfg.Agents.Commands["fake"] = []string{"cmd", "/C", "if exist first (echo done > second) else (echo done > first)"}
+	}
+	raw, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0644))
+	git("add", "-A")
+	git("commit", "-m", "init")
+	require.NoError(t, Run(t.Context(), Options{RootDir: repo, TaskName: "multi", AgentName: "fake"}))
+	require.NoError(t, gate.CleanupTask(t.Context(), repo, "multi", true, false))
+	dir, err := state.LatestArchive(repo, "multi")
+	require.NoError(t, err)
+	for file, stage := range map[string]string{"prompt_1.md": "first", "prompt_3.md": "second"} {
+		data, err := os.ReadFile(filepath.Join(dir, file))
+		require.NoError(t, err)
+		require.Contains(t, string(data), "Stage "+stage)
+	}
 }
 
 func TestRun_MarksRolledBackOnRegression(t *testing.T) {

@@ -2,12 +2,18 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/spf13/cobra"
+
+	"github.com/artisticbones/workflows/internal/runlog"
 )
 
 var targetDir string
@@ -23,6 +29,30 @@ var rootCmd = &cobra.Command{
 
 func init() {
 	rootCmd.PersistentFlags().StringVarP(&targetDir, "dir", "C", "", "Target project directory (defaults to current working directory)")
+}
+
+// logged keeps progress on stderr. Cobra reports the actual error once, and
+// stdout stays available for JSON, prompts and the MCP protocol.
+func logged(run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		logger := log.With(log.NewLogfmtLogger(log.NewSyncWriter(cmd.ErrOrStderr())),
+			"ts", log.DefaultTimestampUTC, "command", cmd.Name())
+		cmd.SetContext(runlog.WithLogger(ctx, logger))
+		defer cmd.SetContext(ctx)
+		start := time.Now()
+		_ = level.Info(logger).Log("msg", "command started", "root", workingDir())
+		err := run(cmd, args)
+		l, status := level.Info(logger), "completed"
+		if err != nil {
+			l, status = level.Error(logger), "failed"
+		}
+		_ = l.Log("msg", "command "+status, "duration", time.Since(start).Round(time.Millisecond))
+		return err
+	}
 }
 
 // Execute runs the root Cobra command.

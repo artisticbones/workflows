@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 const astSignaturesFileName = "ast_signatures.json"
@@ -54,7 +55,7 @@ func ASTSignaturesPath(workDir, taskName string) string {
 
 // SaveSignatureBaseline atomically persists the exported Go signature baseline for taskName.
 func SaveSignatureBaseline(workDir, taskName string, sigs map[string]string) error {
-	return writeJSONAtomic(ASTSignaturesPath(workDir, taskName), sigs)
+	return state.SaveJSON(ASTSignaturesPath(workDir, taskName), sigs)
 }
 
 // LoadSignatureBaseline reads the exported Go signature baseline for taskName, returning (nil, nil) if absent.

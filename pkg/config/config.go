@@ -146,6 +146,23 @@ func (g GatesConfig) EffectiveStages() []StageConfig {
 	return nil
 }
 
+// ValidatedStages checks the actual commands and their keys in persisted evidence.
+func (g GatesConfig) ValidatedStages() ([]StageConfig, error) {
+	stages := g.EffectiveStages()
+	if len(stages) == 0 {
+		return nil, fmt.Errorf("no verification stages or test_cmd configured")
+	}
+
+	names := make(map[string]bool, len(stages))
+	for _, stage := range stages {
+		if strings.TrimSpace(stage.Name) == "" || strings.TrimSpace(stage.Cmd) == "" || names[stage.Name] {
+			return nil, fmt.Errorf("invalid stage %q: unique name and non-empty command required", stage.Name)
+		}
+		names[stage.Name] = true
+	}
+	return stages, nil
+}
+
 // Timeout returns the configured gate timeout duration, defaulting to 120s.
 func (g GatesConfig) Timeout() time.Duration {
 	if g.TimeoutSec <= 0 {
@@ -187,24 +204,11 @@ type InitOptions struct {
 
 // LanguageSpec defines a language-specific gate and protection preset.
 type LanguageSpec struct {
-	Name               string
-	LintCmd            string
-	TestCmd            string
-	Stages             []StageConfig
-	ProtectedRegex     []string
-	TestCmdKeywords    []string
-	TestFileExtensions []string
-}
-
-// CoversProtectedRegex reports whether patterns contain any test file marker for this language.
-func (s LanguageSpec) CoversProtectedRegex(patterns []string) bool {
-	joined := strings.Join(patterns, " ")
-	for _, ext := range s.TestFileExtensions {
-		if strings.Contains(joined, ext) {
-			return true
-		}
-	}
-	return false
+	Name           string
+	LintCmd        string
+	TestCmd        string
+	Stages         []StageConfig
+	ProtectedRegex []string
 }
 
 var languageSpecs = []LanguageSpec{
@@ -218,9 +222,7 @@ var languageSpecs = []LanguageSpec{
 			{Name: "smoke", Cmd: "go test -v -tags=smoke -count=1 ./...", ContinueOnFail: true},
 			{Name: "e2e", Cmd: "go test -v -tags=e2e -count=1 ./...", ContinueOnFail: false},
 		},
-		ProtectedRegex:     []string{`^\.loop/SPEC\.md$`, `_test\.go$`},
-		TestCmdKeywords:    []string{"go test"},
-		TestFileExtensions: []string{".go"},
+		ProtectedRegex: []string{`^\.loop/SPEC\.md$`, `_test\.go$`},
 	},
 	{
 		Name:    "node",
@@ -232,9 +234,7 @@ var languageSpecs = []LanguageSpec{
 			{Name: "smoke", Cmd: "npm run test:smoke --if-present", ContinueOnFail: true},
 			{Name: "e2e", Cmd: "npm run test:e2e --if-present", ContinueOnFail: false},
 		},
-		ProtectedRegex:     []string{`^\.loop/SPEC\.md$`, `\.(test|spec)\.(ts|tsx|js|jsx)$`},
-		TestCmdKeywords:    []string{"npm test", "vitest", "jest"},
-		TestFileExtensions: []string{".ts", ".js", "(ts|", "(js|"},
+		ProtectedRegex: []string{`^\.loop/SPEC\.md$`, `\.(test|spec)\.(ts|tsx|js|jsx)$`},
 	},
 	{
 		Name:    "python",
@@ -246,9 +246,7 @@ var languageSpecs = []LanguageSpec{
 			{Name: "smoke", Cmd: "pytest -m smoke", ContinueOnFail: true},
 			{Name: "e2e", Cmd: "pytest -m e2e", ContinueOnFail: false},
 		},
-		ProtectedRegex:     []string{`^\.loop/SPEC\.md$`, `(^|/)test_.*\.py$`, `_test\.py$`},
-		TestCmdKeywords:    []string{"pytest"},
-		TestFileExtensions: []string{".py"},
+		ProtectedRegex: []string{`^\.loop/SPEC\.md$`, `(^|/)test_.*\.py$`, `_test\.py$`},
 	},
 	{
 		Name:    "rust",
@@ -260,9 +258,7 @@ var languageSpecs = []LanguageSpec{
 			{Name: "smoke", Cmd: "cargo test --test \"*smoke*\"", ContinueOnFail: true},
 			{Name: "e2e", Cmd: "cargo test --test \"*e2e*\"", ContinueOnFail: false},
 		},
-		ProtectedRegex:     []string{`^\.loop/SPEC\.md$`, `(^|/)tests/.*\.rs$`},
-		TestCmdKeywords:    []string{"cargo test"},
-		TestFileExtensions: []string{".rs"},
+		ProtectedRegex: []string{`^\.loop/SPEC\.md$`, `(^|/)tests/.*\.rs$`},
 	},
 }
 
@@ -306,19 +302,6 @@ func ConfigForLanguage(lang string) *Config {
 	cfg.Gates.TestCmd = "make test"
 	cfg.Gates.ProtectedRegex = []string{`^\.loop/SPEC\.md$`}
 	return cfg
-}
-
-// MatchLanguageByTestCmd finds the LanguageSpec matching testCmd keywords.
-func MatchLanguageByTestCmd(testCmd string) (LanguageSpec, bool) {
-	lower := strings.ToLower(testCmd)
-	for _, spec := range languageSpecs {
-		for _, kw := range spec.TestCmdKeywords {
-			if strings.Contains(lower, kw) {
-				return spec, true
-			}
-		}
-	}
-	return LanguageSpec{}, false
 }
 
 // DetectLanguage infers the project language from marker files in rootDir.
@@ -500,6 +483,21 @@ func baseConfig() *Config {
 	}
 }
 
+// CodexCommand builds the template used by both generated configuration and the adapter.
+func CodexCommand(audit, bypass bool, extra ...string) []string {
+	args := []string{"codex", "exec"}
+	switch {
+	case audit:
+		args = append(args, "--sandbox", "read-only")
+	case bypass:
+		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+	default:
+		args = append(args, "--approve-for-me")
+	}
+	args = append(args, extra...)
+	return append(args, "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}")
+}
+
 func defaultAgentsConfig() AgentsConfig {
 	const stdinInstruction = "Follow the instructions provided on stdin."
 	return AgentsConfig{
@@ -508,12 +506,12 @@ func defaultAgentsConfig() AgentsConfig {
 		Commands: map[string][]string{
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "acceptEdits"},
 			"gemini": {"gemini", "-p", stdinInstruction, "-y"},
-			"codex":  {"codex", "exec", "--approve-for-me", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}"},
+			"codex":  CodexCommand(false, false),
 		},
 		AuditCommands: map[string][]string{
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "plan", "--tools", ""},
 			"gemini": {"gemini", "-p", stdinInstruction, "--approval-mode", "plan"},
-			"codex":  {"codex", "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}"},
+			"codex":  CodexCommand(true, false),
 		},
 	}
 }

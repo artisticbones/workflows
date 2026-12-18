@@ -158,6 +158,9 @@ func TestParseAgentOutput(t *testing.T) {
 			wantFindings: 1,
 			wantHigh:     true,
 		},
+		{name: "missing risk", raw: `{"findings":[]}`, wantErr: true},
+		{name: "missing findings", raw: `{"has_high_risk":false}`, wantErr: true},
+		{name: "null findings", raw: `{"has_high_risk":false,"findings":null}`, wantErr: true},
 		{
 			name:    "AC-13 rejects non-verdict JSON output",
 			raw:     `{"level":"info","msg":"no verdict here"}`,

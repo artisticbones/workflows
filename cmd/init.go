@@ -17,7 +17,7 @@ var (
 var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "Initialize .loop/config.yaml, SPEC.md, and AGENTS.md",
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: logged(func(cmd *cobra.Command, args []string) error {
 		created, err := config.InitWithOptions(workingDir(), config.InitOptions{
 			Lang:       initLang,
 			AgentsFile: initAgentsFile,
@@ -34,7 +34,7 @@ var initCmd = &cobra.Command{
 			fmt.Printf("[looper init] Created %s\n", f)
 		}
 		return nil
-	},
+	}),
 }
 
 func init() {

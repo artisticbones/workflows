@@ -43,13 +43,13 @@
 1. **门禁防篡改与 Go AST 反作弊（`pkg/gate`）**：
    - **不变量 I1（门禁不可篡改）**：任务初始化时对受保护文件（`SPEC.md`、`DESIGN.md`、`TEST_PLAN.md`、`*_test.go` 等）持久化 SHA-256 哈希基线（`.loop/state/<task>/protected_hashes.json`）；门禁执行前验签，若发现修改或删除直接判失败并自动通过 `git checkout -- <file>` 还原。
    - **AST 导出签名锁定与反作弊**：基于标准库 `go/parser` + `go/ast` 持久化导出 `interface`/函数/方法签名基线（`ast_signatures.json`），允许新增导出符号、拦截删除或修改既有签名，并直接阻断残留 `panic("TODO")`、`t.Skip()`/`t.Skipf()`/`t.SkipNow()` 及新增 `//nolint`。
-2. **错误等价类去噪熔断与原子状态协议（`pkg/loop`、`pkg/state`、`pkg/mcp`）**：
+2. **错误等价类去噪熔断与原子状态协议（`pkg/gate`、`pkg/state`、`pkg/mcp`）**：
    - 自动剥离报错日志中的时间戳、`0x...` 内存地址与耗时后计算 SHA-256 前 8 字节错误指纹；**连续 3 次同指纹报错**或**连续 2 次受保护文件篡改**即触发 `CIRCUIT_TRIPPED` 中止死循环。
-   - **不变量 I3（状态原子落盘）**：`evidence.json` 采用“同目录临时文件 + `Sync` + `os.Rename`”原子替换，避免半截 JSON 损坏，并持久化 `current_phase`、`protected_hashes`、`breaker_state`。
+   - **不变量 I3（状态原子落盘）**：`evidence.json` 采用“同目录临时文件 + `Sync` + `os.Rename`”原子替换，避免半截 JSON 损坏，并持久化 `current_phase`、`verified_commit` 和 `breaker_state`。受保护文件基线保存在 `protected_hashes.json`。
    - **MCP 协议纯净**：`loop_verify` 透出 `circuit_status`、`breaker_state`、`current_phase` 与 `phase_transition` 阶段切换提示；内部错误日志严格定向 `os.Stderr`，保证 `os.Stdout` 仅输出纯净 JSON-RPC。
 3. **离散数学化 DAG 并发调度（`pkg/dag`、`cmd/run.go`）**：
    - 支持通过 `looper run --blueprint <path>` 调度多节点任务图（详见下方 [DAG 并发调度](#dag-并发调度looper-run---blueprint)）。
-4. **奖励轨迹落盘与对比蒸馏（`pkg/audit`、`pkg/report`）**：
+4. **奖励轨迹落盘与对比蒸馏（`pkg/state`、`pkg/report`）**：
    - 每次门禁运行后向 `.loop/state/<task>/trajectory.jsonl` 追加带标量奖励（`1.0` 通过 / `0.0` 普通失败 / `-1.0` 篡改或回滚熔断）的轨迹记录，并从 `失败 → 成功` 轨迹对中自动蒸馏去重的防坑规则摘要。
 
 ---
@@ -86,11 +86,8 @@ gates:
 
 - **阶段入口快照**：进入每个阶段前记录 `EntryCommit`，阶段通过自动 `Checkpoint` 并推进下一阶段。
 - **独立轮次配额**：每个阶段独立享有 `max_rounds`（默认 5 轮，计入首次验证）验证额度，持久化在 `.loop/state/<task>/evidence.json`。
-- **循环打补丁检测（命中任一条即整阶段撤销回 `EntryCommit`）**：
-  1. `PATCH_LOOP_OSCILLATION`：报错 Hash 在本阶段历史中重复出现（覆盖 `A → A` 与 `A → B → A` 震荡）；
-  2. `PATCH_LOOP_REGRESSION`：失败用例数不降反升（退化）；
-  3. `PATCH_LOOP_SAME_FILES`：连续两轮改动完全相同的这批文件但失败数未下降。
-- **高完成度推进**：按默认顺序验证且还有下一阶段时，若被撤销阶段配置了 `continue_on_fail: true`，则撤销该阶段补丁、记入人工决策清单并继续推进后续阶段；否则中止流水线并生成最终报告。
+- 普通任务可以通过 `stop_on_same_error` 和 `rollback_on_regression` 配置阶段回滚。前者在本阶段重复出现同一指纹时触发，后者在失败数量超过阶段历史最小值时触发。默认启用，可能早于三次连续失败触发。
+- 按顺序运行时，配置了 `continue_on_fail: true` 的阶段回滚后可继续执行下一阶段。连续三次同指纹或连续两次篡改触发的熔断优先停止。反复修改同一批文件不会单独触发回滚。
 
 ---
 
@@ -104,7 +101,8 @@ looper run --blueprint examples/BLUEPRINT.yaml
 
 - **Kahn 拓扑排序与环检测**：执行前验证完整依赖图，若存在循环依赖显式返回 `ErrCycleDetected`。
 - **不变量 I2（零并发写冲突）**：调度器在任意时刻并发派发的节点集合均严格满足两两写集合不相交 $W(u) \cap W(v) = \emptyset$（包含目录前缀包含检测，例如 `pkg/rule/` 与 `pkg/rule/validator.go` 会自动串行化，而 `pkg/rule/` 与 `pkg/rules/` 不会误判冲突）。
-- **多 Worktree 并发与自动合入**：每个就绪节点在独立 Git Worktree 中运行 `gate_cmd`，通过后提交检查点并串行安全合入主分支与清理工作区。
+- **多 Worktree 并发与自动合入**。每个节点在独立工作树中执行。派发前检查所有节点的 `gate_cmd` 非空。`allow_empty` 只允许命令执行零项测试。节点采用连续三次同指纹或连续两次篡改的熔断规则，并保留最大轮次限制。
+- 默认以当前分支为集成分支。可选的 `base_branch` 用于核对当前分支，派发前或合入前发现不匹配时停止，不自动切换分支。
 - **节点重跑**时，Looper 可以复用空目录、清理失效登记，或重建位于预期路径的干净工作树。只有分支已合入当前 `HEAD` 或仅多出一次 Looper 空初始快照时，才会重置分支。若有未提交的修改、未跟踪或被忽略的文件、未合入的代码，Looper 会保留现场并报错。普通任务遇到重名仍会停止。
 
 ---
@@ -179,7 +177,7 @@ looper cleanup feat-order --merge
 | `cleanup <task> --merge` | 检查合入条件，合并到当前分支并清理工作区和任务分支 |
 | `mcp` | 启动 stdio 服务，供客户端调用工具 |
 
-**单独执行 verify 时请先确认工作目录。** 若已有对应 worktree，Looper 优先使用它。否则会在项目目录直接验证，在有 HEAD 的 Git 仓库中，检查点可能包含当前工作区的其他修改。需要隔离时先运行 `looper start feat-order`。
+**单独执行 verify** 时，Looper 优先使用同名任务工作树。找不到任务工作树时会在项目目录运行配置的检查并记录证据，Looper 不会自动提交、还原文件或清理该目录。门禁命令本身仍可修改文件。如需隔离，请先执行 `looper start feat-order`。
 
 `verify` 对 `PASS`、`STAGE_PASSED` 和 `STAGE_ROLLED_BACK` 返回退出码 0。遇到 `RETRY`、停止决策或运行错误时返回 1。使用 `--json` 时从 stdout 读取结果，错误信息写入 stderr。运行时错误省略用法提示。
 
@@ -237,7 +235,7 @@ looper run feat-order --agent codex
 
 Looper 先让 Agent 读取原提示并继续处理现有修改，成功后才进入下一轮验证。**暂停期间请勿用 verify 查看进度**，它会实际执行验证并清除待恢复标记。
 
-旧项目若仍使用旧版 Codex 参数，可将 `agents.commands.codex` 更新为 `["codex", "exec", "--approve-for-me", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}"]`。Looper 会把提示作为 Codex 的位置参数传入，并保持标准输入为空。
+旧项目若仍使用旧版 Codex 参数，可将 `agents.commands.codex` 更新为 `["codex", "exec", "--approve-for-me", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}"]`。Looper 会把提示作为 Codex 的位置参数传入，并保持标准输入为空。 自定义的 `--model` 和 `--profile` 会保留。其他 Agent 只指定 `{{WORKDIR}}` 时仍从标准输入接收任务。审计结果只从标准输出解析。
 
 ### 交付与排错
 
@@ -250,7 +248,25 @@ sandbox:
 
 相对路径以项目根目录为基准，也接受绝对路径（如 `D:/Looper/worktrees`）。设置为 `..` 可沿用 `../wt-<task>`。外部目录需要 Agent 有写权限。已有任务按 Git 登记的分支和路径继续使用，修改配置不会搬迁任务。项目内的任务目录通过本地 Git 排除规则忽略。
 
-以下文件均相对于该目录下的 `.loop/state/<task>/`。合并清理会删除任务工作区和运行记录，需要留档时请先复制。
+### 执行日志与历史证据
+
+CLI 将带 UTC 时间戳的 logfmt 进度日志写入标准错误，标准输出保留给命令结果和 `--json`。运行时可以看到节点调度、工作树位置、Agent 调用及耗时、门禁决策、重试、熔断计数、归档位置和合入结果。Agent 和门禁每运行 30 秒输出一次已用时间。进度日志不打印完整提示词、命令参数或 Agent 回复。最终错误仍可能包含子进程输出的末尾片段。
+
+活动任务的证据在工作树的 `.loop/state/<task>/` 下。DAG 节点执行结束或普通任务执行 `cleanup` 时，Looper 会在清理前将证据保存到**主项目**的 `.loop/state/<task>/runs/<UTC 时间戳-随机后缀>/`。每次清理独立归档，重跑不覆盖历史。归档失败会停止清理，保留工作树。普通任务暂停时仍在原工作树内恢复。
+
+例如，使用以下命令查看已清理节点的最近一次报告，或在 PowerShell 中查找历史记录。
+
+```powershell
+looper report --task dag-C2_TEMPT_CHEAT
+looper report --task dag-C2_TEMPT_CHEAT --json
+Get-ChildItem .loop/state/dag-C2_TEMPT_CHEAT/runs -Directory
+```
+
+- `evidence.json` 中的 `history` 保留每轮门禁结果、变更和违规文件、失败类别及执行循环记录的熔断计数。DAG 的 `execution` 记录 Blueprint、声明的写集合、Agent 调用次数、时间和相对初始快照的最终文件差异。即使发生重试，成功也不会抹去之前的违规记录。
+- `REPORT.md` 和 `report.json` 记录阶段结果。`gate_passed` 仅表示门禁通过，实际合入及清理结果见 `cleanup.json`。没有产出差异的节点仍可通过。`write_set` 参与调度并传入提示词，当前没有强制限制文件写入。
+- 归档还包含已生成的 `trajectory.jsonl`、保护文件哈希、AST 基线和各轮提示词。提示词和错误摘要可能含项目敏感信息，默认仅本地保存，使用 Git 本地排除规则忽略，未设置自动过期。历史归档不参与重新执行、恢复或合入判断。 普通任务按全局验证轮次命名提示词。若最新运行尚未生成报告，`report` 会提示该次归档位置。
+
+### 故障排查
 
 | 现象 | 检查位置与处理 |
 | --- | --- |
@@ -262,7 +278,7 @@ sandbox:
 | `PASS` 后主目录未出现代码 | 在任务工作区查看 `REPORT.md` 和代码差异，确认后执行合并 |
 | Git 拒绝覆盖本地文件 | 在主目录运行 `git status` 和 `git diff`，妥善保存同路径改动后重试合入 |
 
-合入要求报告存在，且每个阶段已通过或属于允许失败并已回滚的阶段。请检查报告中的人工决策项。
+合入要求任务工作树干净、报告存在、所有阶段通过或允许失败且已回滚，并且当前 HEAD 等于记录的 `verified_commit`。旧任务若缺少该字段，需重新验证。复验开始即撤销旧的合入资格。
 
 ## 提示词与命令对冲审查（`looper audit`）
 
@@ -290,14 +306,14 @@ looper audit --dir /path/to/your-project --prompt-only
 │   └── *.go            # 纯 Cobra 参数解析薄壳 (init/doctor/start/verify/run/report/cleanup/mcp/audit)
 ├── pkg/
 │   ├── config/         # .loop/config.yaml、多语言 stages 预设与共享 SessionGuidelines
-│   ├── state/          # 原子状态落盘 (.loop/state/<task>/evidence.json 等)
+│   ├── state/          # 原子状态落盘、轨迹和归档
 │   ├── sandbox/        # Git Worktree 沙箱、防篡改回滚、变更文件与历史提交查询
-│   ├── gate/           # 多阶段状态机、SHA-256 防篡改、Go AST 反作弊、Doctor 与超时清理
-│   ├── loop/           # 外循环无人值守编排引擎与去噪错误指纹熔断器 (breaker.go)
+│   ├── gate/           # 多阶段状态机、错误指纹熔断、SHA-256 防篡改、Go AST 反作弊、Doctor 与超时清理
+│   ├── loop/           # 无人值守执行与中断恢复
 │   ├── dag/            # BLUEPRINT.yaml 解析、Kahn 拓扑排序与写集合不相交并发调度器
 │   ├── report/         # 确定性无建议交付报告与失败→成功防坑规则蒸馏 (REPORT.md + JSON)
 │   ├── adapter/        # 外部无头 Agent CLI 适配器
-│   ├── audit/          # 提示词与命令对冲审查 + 奖励标签 JSONL 轨迹落盘
+│   ├── audit/          # 提示词与命令对冲审查
 │   └── mcp/            # stdio MCP Server（熔断状态/阶段交接透出，stderr 日志隔离）
 ├── examples/           # BLUEPRINT.yaml DAG 并发调度示例
 ├── docs/               # ARCHITECTURE.md、V2_UPGRADE_SPEC.md、V1_VS_V2_GUIDE.md

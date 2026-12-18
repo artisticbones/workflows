@@ -17,14 +17,14 @@ var cleanupCmd = &cobra.Command{
 	Use:   "cleanup <task>",
 	Short: "Optionally merge loop/<task> branch and remove worktree",
 	Args:  cobra.ExactArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: logged(func(cmd *cobra.Command, args []string) error {
 		taskName := args[0]
 		if err := gate.CleanupTask(cmd.Context(), workingDir(), taskName, cleanupMerge, cleanupForce); err != nil {
 			return err
 		}
 		fmt.Printf("[looper cleanup] Cleaned task %s\n", taskName)
 		return nil
-	},
+	}),
 }
 
 func init() {

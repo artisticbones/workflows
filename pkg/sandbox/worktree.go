@@ -71,6 +71,10 @@ func (m *GitManager) preparePath(ctx context.Context, path string, allowEmptyDir
 	if strings.HasPrefix(rel, config.DefaultWorktreeDir+"/") {
 		rel = config.DefaultWorktreeDir
 	}
+	return excludeDir(ctx, root, rel)
+}
+
+func excludeDir(ctx context.Context, root, rel string) error {
 	if _, err := runGit(ctx, root, "check-ignore", "-q", "--", rel+"/"); err == nil {
 		return nil
 	}

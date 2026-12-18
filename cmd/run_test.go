@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -85,8 +86,15 @@ func TestRunCmd_BlueprintFlagRegisteredAndExecutesDAG(t *testing.T) {
 	runAgent = "test-agent"
 
 	runCmd.SetContext(context.Background())
+	var logs bytes.Buffer
+	runCmd.SetErr(&logs)
+	t.Cleanup(func() { runCmd.SetErr(nil) })
 	err = runCmd.RunE(runCmd, nil)
 	require.NoError(t, err)
+	for _, want := range []string{"ts=", "blueprint started", "node=N1_OK", "agent started", "agent completed", "gate decision", "decision=PASS", "changed_files=1", "evidence archived", "worktree cleaned", "command completed"} {
+		require.Contains(t, logs.String(), want)
+	}
+	require.NotContains(t, logs.String(), gateCmd)
 	require.FileExists(t, filepath.Join(repo, "pkg", "ok", "done.txt"))
 
 	// Backward compatibility: without --blueprint and without <task>, runCmd must reject missing arg.
