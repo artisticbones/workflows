@@ -3,13 +3,13 @@ package report
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 
-	"github.com/artisticbones/workflows/pkg/audit"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/sandbox"
 	"github.com/artisticbones/workflows/pkg/state"
@@ -63,6 +63,9 @@ type Report struct {
 	Decisions      []HumanDecisionItem `json:"decisions"`
 	Pitfalls       []PitfallRule       `json:"pitfalls,omitempty"`
 	ReportFile     string              `json:"report_file"`
+	Execution      *state.Execution    `json:"execution,omitempty"`
+	Breaker        *state.BreakerState `json:"breaker_state,omitempty"`
+	History        []state.RoundRecord `json:"history,omitempty"`
 }
 
 // Generate builds the deterministic report from evidence.json, .loop/SPEC.md, and Git history,
@@ -78,11 +81,14 @@ func Generate(ctx context.Context, workDir, taskName string, cfg *config.Config,
 
 	rep := &Report{
 		TaskName:    taskName,
+		Execution:   ev.Execution,
 		TotalStages: len(stages),
 		Stages:      make([]StageSummary, 0, len(stages)),
 		Decisions:   make([]HumanDecisionItem, 0),
 		ReportFile:  state.ReportPath(workDir, taskName),
 	}
+	rep.Breaker = ev.BreakerState
+	rep.History = ev.History
 
 	for _, sc := range stages {
 		st, ok := ev.Stages[sc.Name]
@@ -132,7 +138,7 @@ func Generate(ctx context.Context, workDir, taskName string, cfg *config.Config,
 		rep.CompletionRate = (rep.PassedStages * 100) / rep.TotalStages
 	}
 
-	entries, trajErr := audit.LoadTrajectory(workDir, taskName)
+	entries, trajErr := state.LoadTrajectory(workDir, taskName)
 	if trajErr != nil {
 		return nil, fmt.Errorf("load trajectory for report: %w", trajErr)
 	}
@@ -145,7 +151,29 @@ func Generate(ctx context.Context, workDir, taskName string, cfg *config.Config,
 	if err := os.WriteFile(rep.ReportFile, []byte(md), 0o644); err != nil {
 		return nil, fmt.Errorf("write report %s: %w", rep.ReportFile, err)
 	}
+	snapshot := *rep
+	snapshot.ReportFile = filepath.Base(rep.ReportFile)
+	if err := state.SaveJSON(filepath.Join(filepath.Dir(rep.ReportFile), "report.json"), &snapshot); err != nil {
+		return nil, fmt.Errorf("save structured report: %w", err)
+	}
 	return rep, nil
+}
+
+// LoadArchive returns a historical report without re-evaluating the project's current gates.
+func LoadArchive(dir string) (*Report, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "report.json"))
+	if os.IsNotExist(err) {
+		return nil, fmt.Errorf("latest run has no generated report (evidence in %s)", dir)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load archived report in %s: %w", dir, err)
+	}
+	var rep Report
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return nil, fmt.Errorf("decode archived report in %s: %w", dir, err)
+	}
+	rep.ReportFile = filepath.Join(dir, "REPORT.md")
+	return &rep, nil
 }
 
 // RenderMarkdown formats Report as Markdown strictly presenting facts without suggested solutions.
@@ -153,6 +181,27 @@ func RenderMarkdown(rep *Report) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# 任务交付报告 (%s)\n\n", rep.TaskName)
 	fmt.Fprintf(&sb, "## 1. 完成情况\n\n")
+	if run := rep.Execution; run != nil {
+		fmt.Fprintf(&sb, "- 节点状态为 `%s`，调用 Agent %d 次，最终变更 %d 个文件。\n", run.Status, run.Attempts, len(run.ChangedFiles))
+		if run.FailurePhase != "" {
+			fmt.Fprintf(&sb, "- 执行在 `%s` 阶段中止。\n", run.FailurePhase)
+		}
+		if len(run.ChangedFiles) > 0 {
+			fmt.Fprintf(&sb, "- 变更文件为 `%s`。\n", strings.Join(run.ChangedFiles, "`、`"))
+		}
+		for _, round := range rep.History {
+			if round.FailureKind != "" {
+				fmt.Fprintf(&sb, "- 第 %d 轮门禁失败，原因为 `%s`。", round.Round, round.FailureKind)
+				if len(round.ViolatedFiles) > 0 {
+					fmt.Fprintf(&sb, "涉及受保护文件 `%s`。", strings.Join(round.ViolatedFiles, "`、`"))
+				}
+				sb.WriteString("\n")
+			}
+		}
+	}
+	if rep.Breaker != nil && rep.Breaker.Tripped {
+		fmt.Fprintf(&sb, "- 已触发熔断。%s\n", rep.Breaker.Reason)
+	}
 	fmt.Fprintf(&sb, "- **总体完成度**：%d%%（%d / %d 阶段通过）\n\n", rep.CompletionRate, rep.PassedStages, rep.TotalStages)
 	sb.WriteString("| 阶段 | 状态 | 耗时轮次 | 撤销/阻塞原因 |\n")
 	sb.WriteString("| :--- | :--- | :--- | :--- |\n")
@@ -165,7 +214,9 @@ func RenderMarkdown(rep *Report) string {
 	}
 
 	sb.WriteString("\n## 2. 需要人工干预的决策项\n\n")
-	if len(rep.Decisions) == 0 {
+	if len(rep.Decisions) == 0 && rep.PassedStages != rep.TotalStages {
+		sb.WriteString("存在未通过的阶段，尚无已回滚阶段的决策记录。\n")
+	} else if len(rep.Decisions) == 0 {
 		sb.WriteString("无需要人工干预的决策项，所有阶段均已通过。\n")
 	} else {
 		sb.WriteString("> 注：以下仅客观呈现受阻功能、原因与历史代码关联，不输出任何建议方案，交由人工思考决策。\n\n")
@@ -206,7 +257,7 @@ func RenderMarkdown(rep *Report) string {
 
 // DistillPitfalls extracts deduplicated pitfall rules from contrastive (failure -> success)
 // trajectory pairs within the same task and phase.
-func DistillPitfalls(entries []audit.TrajectoryEntry) []PitfallRule {
+func DistillPitfalls(entries []state.TrajectoryEntry) []PitfallRule {
 	type phaseKey struct {
 		taskID string
 		phase  string
@@ -217,17 +268,17 @@ func DistillPitfalls(entries []audit.TrajectoryEntry) []PitfallRule {
 		fixDiffStat string
 	}
 
-	pendingFailure := make(map[phaseKey]audit.TrajectoryEntry)
+	pendingFailure := make(map[phaseKey]state.TrajectoryEntry)
 	seenRules := make(map[ruleKey]struct{})
 	var rules []PitfallRule
 
 	for _, e := range entries {
 		pk := phaseKey{taskID: e.TaskID, phase: e.Phase}
-		if e.Reward <= audit.RewardFail {
+		if e.Reward <= state.RewardFail {
 			pendingFailure[pk] = e
 			continue
 		}
-		if e.Reward < audit.RewardPass {
+		if e.Reward < state.RewardPass {
 			continue
 		}
 		failEntry, ok := pendingFailure[pk]
@@ -263,7 +314,7 @@ func DistillPitfalls(entries []audit.TrajectoryEntry) []PitfallRule {
 
 // DistillTaskPitfalls loads trajectory.jsonl for taskID and returns distilled rules with their Markdown summary.
 func DistillTaskPitfalls(workDir, taskID string) ([]PitfallRule, string, error) {
-	entries, err := audit.LoadTrajectory(workDir, taskID)
+	entries, err := state.LoadTrajectory(workDir, taskID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -292,7 +343,7 @@ func RenderPitfallsMarkdown(rules []PitfallRule) string {
 	return sb.String()
 }
 
-func formatPitfallSummary(failEntry, passEntry audit.TrajectoryEntry) string {
+func formatPitfallSummary(failEntry, passEntry state.TrajectoryEntry) string {
 	sig := failEntry.ErrorSig
 	if sig == "" {
 		sig = "unknown"
@@ -301,7 +352,7 @@ func formatPitfallSummary(failEntry, passEntry audit.TrajectoryEntry) string {
 	if fixScope == "" {
 		fixScope = "0 files changed"
 	}
-	if failEntry.Reward <= audit.RewardPenalty {
+	if failEntry.Reward <= state.RewardPenalty {
 		return fmt.Sprintf("曾触发高危门禁红线/回滚（指纹 %s），最终在改动 [%s] 后通过验证，后续严禁重复触碰受保护规则或引入同类退化。", sig, fixScope)
 	}
 	return fmt.Sprintf("曾出现门禁失败（指纹 %s），最终通过改动 [%s] 修复并通过验证，修改相关模块时应优先覆盖该边界。", sig, fixScope)

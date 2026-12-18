@@ -4,8 +4,6 @@ package gate
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -15,7 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/artisticbones/workflows/pkg/audit"
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+
+	"github.com/artisticbones/workflows/internal/runlog"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/report"
 	"github.com/artisticbones/workflows/pkg/sandbox"
@@ -40,11 +41,6 @@ const (
 	DecisionStopMaxRounds Decision = "STOP_MAX_ROUNDS"
 )
 
-type patchLoopFinding struct {
-	detected bool
-	reason   string
-}
-
 type stageRunContext struct {
 	ev            *state.Evidence
 	st            *state.StageState
@@ -58,31 +54,29 @@ func (sc *stageRunContext) stageCfg() config.StageConfig {
 	return sc.stages[sc.stageIdx]
 }
 
-func (sc *stageRunContext) allStagesCompleted() bool {
-	for _, s := range sc.stages {
-		st, ok := sc.ev.Stages[s.Name]
-		if !ok || (st.Status != state.StagePassed && st.Status != state.StageRolledBack) {
-			return false
-		}
-	}
-	return true
+func stageAccepted(stage config.StageConfig, status state.StageStatus) bool {
+	return status == state.StagePassed || (stage.ContinueOnFail && status == state.StageRolledBack)
 }
 
 // VerifyResult holds the structured evidence for one verification round.
 type VerifyResult struct {
-	Stage            string   `json:"stage"`
-	NextStage        string   `json:"next_stage,omitempty"`
-	Round            int      `json:"round"`
-	Decision         Decision `json:"decision"`
-	Passed           bool     `json:"passed"`
-	FailureCount     int      `json:"failure_count"`
-	ErrorHash        string   `json:"error_hash"`
-	ErrorTail        string   `json:"error_tail"`
-	ViolatedFiles    []string `json:"violated_files"`
-	RolledBack       bool     `json:"rolled_back"`
-	RollbackReason   string   `json:"rollback_reason,omitempty"`
-	ReportFile       string   `json:"report_file,omitempty"`
-	ActionableAdvice string   `json:"actionable_advice"`
+	Stage            string             `json:"stage"`
+	NextStage        string             `json:"next_stage,omitempty"`
+	Round            int                `json:"round"`
+	TaskRound        int                `json:"task_round"`
+	CurrentPhase     string             `json:"current_phase"`
+	BreakerState     state.BreakerState `json:"breaker_state"`
+	Decision         Decision           `json:"decision"`
+	Passed           bool               `json:"passed"`
+	FailureCount     int                `json:"failure_count"`
+	FailureKind      string             `json:"failure_kind,omitempty"`
+	ErrorHash        string             `json:"error_hash"`
+	ErrorTail        string             `json:"error_tail"`
+	ViolatedFiles    []string           `json:"violated_files"`
+	RolledBack       bool               `json:"rolled_back"`
+	RollbackReason   string             `json:"rollback_reason,omitempty"`
+	ReportFile       string             `json:"report_file,omitempty"`
+	ActionableAdvice string             `json:"actionable_advice"`
 }
 
 // GateRunner executes deterministic multi-stage verification with patch-loop rollback.
@@ -90,6 +84,8 @@ type GateRunner struct {
 	WorkDir string
 	Config  *config.Config
 	Sandbox *sandbox.GitManager
+	// DeferReport lets the DAG worker publish a single report after saving its final breaker counters.
+	DeferReport bool
 }
 
 // NewGateRunner constructs a GateRunner anchored at workDir.
@@ -107,15 +103,15 @@ func (r *GateRunner) Verify(ctx context.Context, taskName string) (*VerifyResult
 }
 
 // VerifyStage runs a specific stage (or the current active stage if stageName is empty).
-func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string) (*VerifyResult, error) {
+func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string) (_ *VerifyResult, resultErr error) {
 	ev, err := state.Load(r.WorkDir, taskName)
 	if err != nil {
 		return nil, fmt.Errorf("load state: %w", err)
 	}
 
-	stages := r.Config.Gates.EffectiveStages()
-	if len(stages) == 0 {
-		return nil, fmt.Errorf("no verification stages or test_cmd configured")
+	stages, err := r.Config.Gates.ValidatedStages()
+	if err != nil {
+		return nil, err
 	}
 
 	stageIdx, stageCfg, err := selectStage(stages, ev.CurrentStageIndex, stageName)
@@ -123,6 +119,22 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		return nil, err
 	}
 	st := ev.Stage(stageCfg.Name)
+	// Invalidate a past verdict before running checks that may fail or be interrupted.
+	rechecking := st.Status != state.StagePending || ev.VerifiedCommit != ""
+	if rechecking {
+		st.Status = state.StagePending
+		st.RollbackReason = ""
+		ev.VerifiedCommit = ""
+		if ev.CurrentStageIndex > stageIdx {
+			ev.CurrentStageIndex = stageIdx
+		}
+		if err := state.Save(r.WorkDir, taskName, ev); err != nil {
+			return nil, fmt.Errorf("invalidate previous verification: %w", err)
+		}
+	}
+	logger := log.With(runlog.From(ctx), "task", taskName, "stage", stageCfg.Name, "round", st.Round+1)
+	finish := runlog.Start(ctx, "gate evaluation", "task", taskName, "stage", stageCfg.Name, "round", st.Round+1)
+	defer func() { finish(resultErr) }()
 
 	tamperViolations, err := r.runTamperCheck(ctx, taskName)
 	if err != nil {
@@ -136,37 +148,56 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	for _, tv := range tamperViolations {
 		violated = mergeUnique(violated, []string{tv.File})
 	}
-	if err := r.Config.Gates.ValidateRequiredDocs(r.WorkDir); err != nil {
-		return nil, err
+	if len(violated) == 0 {
+		if err := r.Config.Gates.ValidateRequiredDocs(r.WorkDir); err != nil {
+			return nil, err
+		}
 	}
 
 	ev.CurrentRound++
 	st.Round++
 
 	var (
-		rawOut string
-		passed bool
+		rawOut      string
+		passed      bool
+		failureKind string
 	)
-	if len(tamperViolations) > 0 {
-		passed = false
+	if len(violated) > 0 {
+		failureKind = "tamper"
 		rawOut = formatTamperViolations(tamperViolations)
+		if len(tamperViolations) == 0 {
+			rawOut = "[tamper violation] protected files changed: " + strings.Join(violated, ", ")
+		}
 	} else {
 		astViolations, astErr := r.runASTCheck(taskName, touchedFiles)
 		if astErr != nil {
 			return nil, astErr
 		}
 		if len(astViolations) > 0 {
+			failureKind = "astcheck"
+			first := astViolations[0]
+			_ = level.Warn(logger).Log("msg", "AST check failed", "violations", len(astViolations),
+				"kind", first.Kind, "file", first.File, "line", first.Line)
 			passed = false
 			rawOut = formatASTViolations(astViolations)
 		} else {
+			_ = level.Info(logger).Log("msg", "running gate commands", "timeout", r.Config.Gates.Timeout())
 			rawOut, passed = r.runStageCommands(ctx, stageIdx, stageCfg)
+			if !passed {
+				failureKind = "command"
+				if strings.Contains(rawOut, "[empty test run]") {
+					failureKind = "empty_tests"
+				}
+			}
 		}
 	}
 
 	res := &VerifyResult{
 		Stage:         stageCfg.Name,
 		Round:         st.Round,
+		TaskRound:     ev.CurrentRound,
 		Passed:        passed,
+		FailureKind:   failureKind,
 		ViolatedFiles: violated,
 	}
 	if res.ViolatedFiles == nil {
@@ -182,11 +213,21 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		res:           res,
 	}
 
+	if !passed {
+		res.ErrorTail = state.TailLines(rawOut, 80)
+		res.FailureCount = countFailures(rawOut)
+	}
+	previous := ev.BreakerState
+	if n := len(ev.History); n > 0 && ev.History[n-1].Stage != res.Stage {
+		previous = nil
+	}
+	res.BreakerState = NewCircuitBreakerFromState(previous).Record(res.ErrorTail, len(violated) > 0, passed)
 	var generateReport bool
 	if passed {
 		generateReport, err = r.handleStagePass(ctx, sc)
 	} else {
-		generateReport, err = r.handleStageFail(ctx, sc, rawOut, touchedFiles)
+		res.ErrorHash = res.BreakerState.LastErrorFingerprint
+		generateReport, err = r.handleStageFail(ctx, sc)
 	}
 	if err != nil {
 		return nil, err
@@ -198,32 +239,40 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		Decision:      string(res.Decision),
 		Passed:        res.Passed,
 		FailureCount:  res.FailureCount,
+		FailureKind:   res.FailureKind,
 		ErrorHash:     res.ErrorHash,
 		TouchedFiles:  touchedFiles,
 		ViolatedFiles: res.ViolatedFiles,
 		RolledBack:    res.RolledBack,
 	})
 
+	ev.RecordBreaker(res.BreakerState)
+	res.CurrentPhase = res.Stage
+	if res.NextStage != "" {
+		res.CurrentPhase = res.NextStage
+	}
+	ev.CurrentPhase = res.CurrentPhase
 	ev.PendingResume = nil
+	logBreaker(runlog.From(ctx), taskName, res, res.BreakerState)
 	if err := state.Save(r.WorkDir, taskName, ev); err != nil {
 		return nil, fmt.Errorf("save state: %w", err)
 	}
 
 	penalized := len(res.ViolatedFiles) > 0 || res.RolledBack ||
 		res.Decision == DecisionStopCircuitBreaker || res.Decision == DecisionStopMaxRounds
-	if err := audit.AppendTrajectory(r.WorkDir, audit.TrajectoryEntry{
+	if err := state.AppendTrajectory(r.WorkDir, state.TrajectoryEntry{
 		TaskID:    taskName,
 		Phase:     stageCfg.Name,
 		Round:     st.Round,
 		ErrorSig:  res.ErrorHash,
 		ErrorTail: state.TailLines(res.ErrorTail, 8),
-		Reward:    audit.ComputeReward(res.Passed, penalized),
+		Reward:    state.ComputeReward(res.Passed, penalized),
 		DiffStat:  formatDiffStat(touchedFiles),
 	}); err != nil {
 		return nil, fmt.Errorf("append trajectory: %w", err)
 	}
 
-	if generateReport {
+	if (generateReport || rechecking) && !r.DeferReport {
 		rep, repErr := report.Generate(ctx, r.WorkDir, taskName, r.Config, r.Sandbox)
 		if repErr != nil {
 			return nil, fmt.Errorf("generate report: %w", repErr)
@@ -231,6 +280,13 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		res.ReportFile = rep.ReportFile
 	}
 
+	l := level.Info(logger)
+	if !res.Passed || len(violated) > 0 {
+		l = level.Warn(logger)
+	}
+	_ = l.Log("msg", "gate decision", "decision", res.Decision, "passed", res.Passed,
+		"failure_kind", failureKind, "failures", res.FailureCount, "touched", len(touchedFiles),
+		"violated", strings.Join(violated, ","), "rolled_back", res.RolledBack, "rollback_reason", res.RollbackReason)
 	return res, nil
 }
 
@@ -249,7 +305,7 @@ func (r *GateRunner) runTamperCheck(ctx context.Context, taskName string) ([]Tam
 		}
 		return nil, nil
 	}
-	return VerifyAndRestoreProtected(ctx, r.WorkDir, baseline)
+	return checkProtected(ctx, r.WorkDir, baseline, r.Sandbox != nil)
 }
 
 func (r *GateRunner) runASTCheck(taskName string, touchedFiles []string) ([]ASTViolation, error) {
@@ -292,6 +348,9 @@ func (r *GateRunner) runASTCheck(taskName string, touchedFiles []string) ([]ASTV
 func (r *GateRunner) prepareSandboxState(ctx context.Context, ev *state.Evidence, st *state.StageState) ([]string, []string, error) {
 	if r.Sandbox == nil {
 		return nil, nil, nil
+	}
+	if ev.CurrentRound == 0 && st.EntryCommit == "" {
+		st.EntryCommit = ev.BaseCommit
 	}
 	if ev.BaseCommit == "" || st.EntryCommit == "" {
 		head, err := r.Sandbox.HeadCommit(ctx, r.WorkDir)
@@ -403,7 +462,8 @@ func (r *GateRunner) handleStagePass(ctx context.Context, sc *stageRunContext) (
 	stageCfg := sc.stageCfg()
 	sc.st.Status = state.StagePassed
 	sc.st.ErrorHashes = nil
-	sc.st.LastTouchedFiles = nil
+	sc.st.BestFailureCount = -1
+	sc.st.LastErrorTail = ""
 
 	if r.Sandbox != nil {
 		if err := r.Sandbox.Checkpoint(ctx, r.WorkDir, fmt.Sprintf("loop: stage %s passed", stageCfg.Name)); err != nil {
@@ -411,99 +471,81 @@ func (r *GateRunner) handleStagePass(ctx context.Context, sc *stageRunContext) (
 		}
 	}
 
-	if sc.explicitStage != "" && !sc.allStagesCompleted() {
-		sc.res.Decision = DecisionStagePassed
-		sc.res.ActionableAdvice = fmt.Sprintf("Stage %q passed. Run remaining pipeline stages to complete.", stageCfg.Name)
-		return false, nil
+	for i, stage := range sc.stages {
+		if st := sc.ev.Stages[stage.Name]; st == nil || !stageAccepted(stage, st.Status) {
+			sc.ev.CurrentStageIndex = i
+			sc.res.Decision = DecisionStagePassed
+			sc.res.NextStage = stage.Name
+			sc.res.ActionableAdvice = fmt.Sprintf("Stage %q passed. Proceed to next stage %q.", stageCfg.Name, stage.Name)
+			return false, nil
+		}
 	}
-
-	if sc.explicitStage == "" && sc.stageIdx+1 < len(sc.stages) {
-		sc.ev.CurrentStageIndex = sc.stageIdx + 1
-		sc.res.Decision = DecisionStagePassed
-		sc.res.NextStage = sc.stages[sc.stageIdx+1].Name
-		sc.res.ActionableAdvice = fmt.Sprintf("Stage %q passed. Proceed to next stage %q.", stageCfg.Name, sc.res.NextStage)
-		return false, nil
+	if r.Sandbox != nil {
+		head, err := r.Sandbox.HeadCommit(ctx, r.WorkDir)
+		if err != nil {
+			return false, err
+		}
+		sc.ev.VerifiedCommit = head
 	}
-
 	sc.ev.CurrentStageIndex = len(sc.stages)
 	sc.res.Decision = DecisionPass
-	sc.res.ActionableAdvice = "All pipeline stages passed. Report generated."
+	sc.res.ActionableAdvice = "Pipeline complete. Review the stage results in the report."
 	return true, nil
 }
 
-func (r *GateRunner) handleStageFail(ctx context.Context, sc *stageRunContext, rawOut string, touchedFiles []string) (bool, error) {
-	stageCfg := sc.stageCfg()
-	sc.res.ErrorTail = state.TailLines(rawOut, 80)
-	sc.res.ErrorHash = hashNormalized(sc.res.ErrorTail)
-	sc.res.FailureCount = countFailures(rawOut)
-	sc.st.LastErrorTail = sc.res.ErrorTail
-
-	finding := detectPatchLoop(sc.st, r.Config.CircuitBreaker, sc.res.ErrorHash, sc.res.FailureCount, touchedFiles)
-	hitMaxRounds := sc.st.Round >= r.Config.CircuitBreaker.MaxRounds
-
-	generateReport := false
-	if finding.detected || hitMaxRounds {
-		reason := finding.reason
-		if !finding.detected {
-			reason = fmt.Sprintf("MAX_ROUNDS_EXCEEDED (%d/%d)", sc.st.Round, r.Config.CircuitBreaker.MaxRounds)
-		}
-		if r.Sandbox != nil && sc.st.EntryCommit != "" {
-			if err := r.Sandbox.RollbackToCommit(ctx, r.WorkDir, sc.st.EntryCommit); err != nil {
-				return false, fmt.Errorf("rollback stage %s to %s: %w", stageCfg.Name, sc.st.EntryCommit, err)
-			}
-		}
-		sc.st.Status = state.StageRolledBack
-		sc.st.RollbackReason = reason
-		sc.res.RolledBack = true
-		sc.res.RollbackReason = reason
-
-		if stageCfg.ContinueOnFail && sc.stageIdx+1 < len(sc.stages) && sc.explicitStage == "" {
-			sc.ev.CurrentStageIndex = sc.stageIdx + 1
-			sc.res.Decision = DecisionStageRolledBack
-			sc.res.NextStage = sc.stages[sc.stageIdx+1].Name
-			sc.res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s). Recorded for human decision; continue to stage %q.", stageCfg.Name, reason, sc.res.NextStage)
-		} else {
-			if finding.detected {
-				sc.res.Decision = DecisionStopCircuitBreaker
-			} else {
-				sc.res.Decision = DecisionStopMaxRounds
-			}
-			sc.res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s). Pipeline stopped and report generated for human decision.", stageCfg.Name, reason)
-			generateReport = true
-		}
-	} else {
-		sc.res.Decision = DecisionRetry
-		sc.res.ActionableAdvice = fmt.Sprintf("Fix errors in stage %q shown in error_tail, then call verify again.", stageCfg.Name)
+func (r *GateRunner) handleStageFail(ctx context.Context, sc *stageRunContext) (bool, error) {
+	stage, st, res := sc.stageCfg(), sc.st, sc.res
+	cb := r.Config.CircuitBreaker
+	st.LastErrorTail = res.ErrorTail
+	var reason string
+	switch {
+	case res.BreakerState.Tripped:
+		// A hard stop takes precedence over optional stage advancement.
+		res.Decision = DecisionStopCircuitBreaker
+		res.ActionableAdvice = res.BreakerState.Reason
+	case cb.StopOnSameError && slices.Contains(st.ErrorHashes, res.ErrorHash):
+		reason = "PATCH_LOOP_OSCILLATION (repeated error hash in stage history)"
+	case cb.RollbackOnRegression && st.BestFailureCount >= 0 && res.FailureCount > st.BestFailureCount:
+		reason = fmt.Sprintf("PATCH_LOOP_REGRESSION (failures increased from %d to %d)", st.BestFailureCount, res.FailureCount)
+	case st.Round >= cb.MaxRounds:
+		reason = fmt.Sprintf("MAX_ROUNDS_EXCEEDED (%d/%d)", st.Round, cb.MaxRounds)
+		res.Decision = DecisionStopMaxRounds
+	default:
+		res.Decision = DecisionRetry
+		res.ActionableAdvice = fmt.Sprintf("Fix errors in stage %q shown in error_tail, then call verify again.", stage.Name)
 	}
 
-	if sc.st.BestFailureCount < 0 || sc.res.FailureCount < sc.st.BestFailureCount {
-		sc.st.BestFailureCount = sc.res.FailureCount
+	if st.BestFailureCount < 0 || res.FailureCount < st.BestFailureCount {
+		st.BestFailureCount = res.FailureCount
 	}
-	sc.st.ErrorHashes = append(sc.st.ErrorHashes, sc.res.ErrorHash)
-	sc.st.LastTouchedFiles = touchedFiles
-	return generateReport, nil
-}
-
-func detectPatchLoop(st *state.StageState, cb config.CircuitBreakerConfig, errorHash string, failureCount int, touchedFiles []string) patchLoopFinding {
-	if cb.StopOnSameError && slices.Contains(st.ErrorHashes, errorHash) {
-		return patchLoopFinding{
-			detected: true,
-			reason:   "PATCH_LOOP_OSCILLATION (repeated error hash in stage history)",
+	st.ErrorHashes = append(st.ErrorHashes, res.ErrorHash)
+	if reason == "" {
+		return res.Decision == DecisionStopCircuitBreaker, nil
+	}
+	if r.Sandbox != nil && st.EntryCommit != "" {
+		if err := r.Sandbox.RollbackToCommit(ctx, r.WorkDir, st.EntryCommit); err != nil {
+			return false, fmt.Errorf("rollback stage %s to %s: %w", stage.Name, st.EntryCommit, err)
 		}
 	}
-	if cb.RollbackOnRegression && st.BestFailureCount >= 0 && failureCount > st.BestFailureCount {
-		return patchLoopFinding{
-			detected: true,
-			reason:   fmt.Sprintf("PATCH_LOOP_REGRESSION (failures increased from %d to %d)", st.BestFailureCount, failureCount),
-		}
+	st.Status = state.StageRolledBack
+	st.RollbackReason = reason
+	res.RolledBack = true
+	res.RollbackReason = reason
+	if stage.ContinueOnFail && sc.stageIdx+1 < len(sc.stages) && sc.explicitStage == "" {
+		sc.ev.CurrentStageIndex = sc.stageIdx + 1
+		res.Decision = DecisionStageRolledBack
+		res.NextStage = sc.stages[sc.stageIdx+1].Name
+		res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s). Continue to stage %q.", stage.Name, reason, res.NextStage)
+		return false, nil
 	}
-	if len(touchedFiles) > 0 && slices.Equal(st.LastTouchedFiles, touchedFiles) && st.BestFailureCount >= 0 && failureCount >= st.BestFailureCount {
-		return patchLoopFinding{
-			detected: true,
-			reason:   fmt.Sprintf("PATCH_LOOP_SAME_FILES (repeated edits to %v without reducing failures)", touchedFiles),
-		}
+	if res.Decision != DecisionStopMaxRounds {
+		res.Decision = DecisionStopCircuitBreaker
+		res.BreakerState.Tripped = true
+		res.BreakerState.Status = BreakerStatusTripped
+		res.BreakerState.Reason = reason
 	}
-	return patchLoopFinding{}
+	res.ActionableAdvice = fmt.Sprintf("Stage %q stopped (%s). Review the report.", stage.Name, reason)
+	return true, nil
 }
 
 func selectStage(stages []config.StageConfig, currentIdx int, explicitName string) (int, config.StageConfig, error) {
@@ -563,14 +605,6 @@ func runShell(ctx context.Context, dir, command string, timeout time.Duration) (
 		return buf.String(), runCtx.Err()
 	}
 	return buf.String(), err
-}
-
-var timingRe = regexp.MustCompile(`\d+\.\d+s`)
-
-func hashNormalized(s string) string {
-	clean := timingRe.ReplaceAllString(s, "X.Xs")
-	sum := sha256.Sum256([]byte(clean))
-	return hex.EncodeToString(sum[:])
 }
 
 var (

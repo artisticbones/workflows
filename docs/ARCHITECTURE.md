@@ -87,8 +87,8 @@ flowchart TD
 #### 2. `pkg/state` — 跨轮次状态持久化
 - **文件**：`pkg/state/store.go`
 - **核心职责**：
-  - 读写 `.loop/state/<task>/evidence.json`，持久化任务基线 `BaseCommit`、当前阶段索引 `CurrentStageIndex`、各阶段状态 `StageState`（`EntryCommit`、`Round`、`BestFailureCount`、`ErrorHashes`、`LastTouchedFiles`、`AllTouchedFiles`、`RollbackReason`、`LastErrorTail`）及完整轮次记录 `History`。
-  - 统一管理 `.loop/state/<task>/` 下 `evidence.json`、`prompt_<round>.md`、`REPORT.md` 路径。
+  - 读写 `.loop/state/<task>/evidence.json`，持久化任务基线 `BaseCommit`、已验证提交 `VerifiedCommit`、当前阶段索引 `CurrentStageIndex`、各阶段状态 `StageState`（`EntryCommit`、`Round`、`BestFailureCount`、`ErrorHashes`、`AllTouchedFiles`、`RollbackReason`、`LastErrorTail`）及完整轮次记录 `History`。
+  - 统一管理 `.loop/state/<task>/` 下 `evidence.json`、`prompt_<round>.md`、`REPORT.md` 和 `trajectory.jsonl` 路径。
   - `Evidence.PendingResume`（JSON 键 `pending_resume`）保存中断调用的 `agent`、`stage`、`round`、`prompt_file` 和 `reason`。`current_round` 是全任务累计验证轮数，`stages` 独立记录每阶段轮数。
   - 提供跨包共享的 `TailLines` 日志尾行截取工具。
 
@@ -111,13 +111,9 @@ flowchart TD
   - 按序推进 `gates.stages`（未配置时回退单阶段 `test_cmd`），入口强校验 `gates.required_docs` 存在且非空，并将 `required_docs` 自动并入 `EffectiveProtectedRegex()` 防篡改保护。
   - 首阶段先跑 `lint_cmd`，跨平台带超时运行阶段命令；默认启用防空跑检测（`isEmptyTestRun`），拦截 `[no test files]` / `collected 0 items` / `running 0 tests` 等假绿输出（可按阶段配 `allow_empty: true` 豁免）。
   - 提供 `StartTask`（`start` / `run` / MCP `loop_start` 准入校验、Worktree 创建与自定义 `required_docs` 同步）与 `CleanupTask` / `CheckMergeReady`（`cleanup --merge` 合入终审：校验所有阶段已完成且 `REPORT.md` 已生成）。
-  - **3 信号循环打补丁检测（`detectPatchLoop`）**：
-    1. `PATCH_LOOP_OSCILLATION`：错误尾行归一化哈希在当前阶段历史中重复出现；
-    2. `PATCH_LOOP_REGRESSION`：失败用例数较阶段历史最优值增加；
-    3. `PATCH_LOOP_SAME_FILES`：连续两轮改动完全相同的文件集合且失败数未下降。
-  - 命中任一信号或达到 `max_rounds` 时，回滚当前阶段至 `EntryCommit`：
-    - 非阻断阶段（`continue_on_fail: true`）返回 `STAGE_ROLLED_BACK` 并推进到下一阶段；
-    - 阻断阶段返回 `STOP_CIRCUIT_BREAKER` / `STOP_MAX_ROUNDS` 并触发终态交付报告生成。
+  - `pkg/gate/breaker.go` 根据错误指纹和篡改次数计算熔断状态。`VerifyStage` 统一形成最终决策，写入各轮证据与轨迹。CLI、DAG 和 MCP 共用这份结果。
+  - 同一阶段连续三次相同错误指纹或连续两次篡改时停止，优先于 `continue_on_fail`。普通任务还可启用阶段内的错误重复与失败数回升检测，DAG 不启用这两项。
+  - 阶段回滚规则或轮数上限生效时，任务工作树回到 `EntryCommit`。按顺序运行的非阻断阶段有下一阶段时可继续。
 
 #### 5. `pkg/report` — 确定性无建议交付报告
 - **文件**：`pkg/report/report.go`
@@ -129,7 +125,7 @@ flowchart TD
 #### 6. `pkg/adapter` — 外部无头 Agent CLI 适配器
 - **文件**：`pkg/adapter/adapter.go`
 - **核心职责**：
-  - 模板包含 `{{PROMPT}}` 时展开提示正文，`{{PROMPT_FILE}}` 展开提示文件绝对路径，`{{WORKDIR}}` 展开工作目录。没有占位符时通过 stdin 传入正文。默认可写 Codex 命令为 `codex exec --approve-for-me --ephemeral --skip-git-repo-check --color never -C <workdir> <prompt>`，Codex 调用保持 stdin 为空。
+  - 模板包含 `{{PROMPT}}` 时展开提示正文，`{{PROMPT_FILE}}` 展开提示文件绝对路径，`{{WORKDIR}}` 展开工作目录。没有提示词或提示文件占位符时通过 stdin 传入正文。默认可写 Codex 命令为 `codex exec --approve-for-me --ephemeral --skip-git-repo-check --color never -C <workdir> <prompt>`，Codex 调用保持 stdin 为空。
   - 修复与审查共用 `agents.timeout_sec`（每次调用默认 600 秒），各条门禁命令使用 `gates.timeout_sec`（默认 120 秒）。
   - 提供 `Execute`（读取 `agents.commands`）与 `ExecuteAudit`（读取 `agents.audit_commands`）两个显式入口，缺失配置时精确提示对应配置键。
 
@@ -144,7 +140,7 @@ flowchart TD
 - **文件**：
   - `pkg/audit/collect.go`：目录校验、资产汇总（`SessionGuidelines`、`AGENTS.md`、`SPEC.md`、`config.yaml`、项目/全局 `SKILL.md`）、大小写感知去重与宿主机外部路径脱敏（`~/...` / `<external>/...`）
   - `pkg/audit/audit.go`：拼装只读审查提示词，创建严格空临时目录与外部临时提示词文件，通过 `adapter.ExecuteAudit` 调用只读 Agent CLI 并强制执行 `HasHighRisk`
-  - `pkg/audit/parse.go`：从含日志噪声或 Markdown 围栏的 Agent 输出中提取结构化 JSON 裁决
+  - `pkg/audit/parse.go` 只从 Agent 标准输出解析包含 `has_high_risk` 和 `findings` 的完整结果。
 
 #### 9. `pkg/mcp` — stdio MCP Server
 - **文件**：`pkg/mcp/server.go`
@@ -229,13 +225,16 @@ target-repo/
         └── feat-order/              # 分支 loop/feat-order
             └── .loop/state/feat-order/
                 ├── evidence.json    # 阶段、历史与可选的 pending_resume
-                ├── prompt_1.md      # 按阶段内轮次命名
+                ├── prompt_1.md      # 普通任务按全局验证轮次命名，DAG 按节点尝试次数命名
                 └── REPORT.md        # 终态生成或手动运行 report
 ```
 
 - CLI 和 MCP 共享 `sandbox.worktree_dir`。相对路径从项目根目录解析，支持绝对路径，设为 `..` 时使用旧布局 `../wt-<task>`。项目内任务目录通过 Git 的 `info/exclude` 忽略。
 - 恢复、验证、报告与清理按当前仓库的 `git worktree list --porcelain -z` 查找 `loop/<task>`，校验路径和 Git 公共目录，兼容旧任务及配置变更。
 - `StartTask` 从 HEAD 创建任务分支，复制主目录的 `.loop/`（排除状态与工作树目录），并同步自定义相对路径前置文档。快照可能包含主目录尚未提交的配置改动。
-- `verify` 和 `report` 在有 HEAD 的 Git 仓库中优先使用同名任务工作区，否则使用项目目录。无 Git 或无 HEAD 时跳过 Git 保护、提交和实际回滚。
-- `CheckMergeReady` 要求每个配置阶段为 `passed`，或同时满足 `continue_on_fail: true` 和 `rolled_back`，并要求报告文件存在。
-- `cleanup --merge` 执行 `git merge --no-ff` 合入当前分支。合并失败时保留现场。合并成功后删除任务工作区的 `.loop/state/`，移除 worktree 并清理任务分支。需长期保存的运行证据应在清理前归档。
+- `verify` 和 `report` 在有 HEAD 的 Git 仓库中优先使用同名任务工作区，否则使用项目目录。在项目目录验证时，Looper 只记录检查结果，不自动执行 Git 还原、提交或回滚。
+- `CheckMergeReady` 要求每个配置阶段为 `passed`，或同时满足 `continue_on_fail: true` 和 `rolled_back`，并要求报告文件存在、任务 HEAD 匹配已验证提交。
+- `GitManager.Cleanup` 在合并或移除工作树之前调用 `state.Archive`，将任务已有的运行文件复制到主仓库 `.loop/state/<task>/runs/` 下的临时目录，然后重命名为独立的历史目录。归档失败时保留工作树。清理结束后用 `cleanup.json` 记录是否请求合入、合入是否成功和清理是否完成。
+- `cleanup --merge` 拒绝未提交改动，按验证过的提交 SHA 执行 `git merge --no-ff`。合并成功后移除工作树并清理任务分支，不提前删除活动证据。
+- DAG 在 Agent 失败、门禁结束或上下文取消后先记录节点结果，再生成报告并清理。失败路径独立于已取消的上下文。历史与活动证据分开存放，只有 `report` 在没有活动工作树和本地活动证据时读取最近一次归档。历史报告无需当前项目配置，不能用于授权新的合入。
+- CLI 使用 `internal/runlog` 将命令级日志注入上下文，Agent 调用和门禁评估每 30 秒记录一次耗时，结束时停止计时。日志只写到标准错误，MCP 的标准输入输出不受影响。

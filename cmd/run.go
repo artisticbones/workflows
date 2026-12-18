@@ -3,12 +3,13 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 
-	"github.com/go-kit/log"
 	"github.com/spf13/cobra"
 
+	"github.com/artisticbones/workflows/internal/runlog"
 	"github.com/artisticbones/workflows/pkg/adapter"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/dag"
@@ -24,8 +25,10 @@ var runCmd = &cobra.Command{
 	Use:   "run [task]",
 	Short: "Run headless outer-loop or a BLUEPRINT.yaml DAG inside isolated git worktrees",
 	Args:  cobra.MaximumNArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		logger := log.NewLogfmtLogger(log.NewSyncWriter(os.Stderr))
+	RunE: logged(func(cmd *cobra.Command, args []string) error {
+		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+		defer stop()
+		logger := runlog.From(ctx)
 		rootDir := workingDir()
 
 		if bpPath := strings.TrimSpace(runBlueprint); bpPath != "" {
@@ -48,20 +51,15 @@ var runCmd = &cobra.Command{
 			if cfg == nil {
 				cfg = config.DefaultConfig()
 			}
-			agentRunner := dag.AgentExecutor(adapter.NewRunner(cfg))
-			var wtDir string
-			if cfg != nil {
-				wtDir = cfg.Sandbox.WorktreeDir
-			}
 			scheduler := dag.NewScheduler(dag.Options{
 				RootDir:     rootDir,
-				WorktreeDir: wtDir,
+				WorktreeDir: cfg.Sandbox.WorktreeDir,
 				Config:      cfg,
 				AgentName:   runAgent,
-				AgentRunner: agentRunner,
+				AgentRunner: adapter.NewRunner(cfg),
 				Logger:      logger,
 			})
-			res, err := scheduler.Run(cmd.Context(), bp)
+			res, err := scheduler.Run(ctx, bp)
 			if err != nil {
 				return err
 			}
@@ -74,7 +72,7 @@ var runCmd = &cobra.Command{
 			return fmt.Errorf("accepts 1 arg(s), received %d (or specify --blueprint <path>)", len(args))
 		}
 		taskName := args[0]
-		if err := loop.Run(cmd.Context(), loop.Options{
+		if err := loop.Run(ctx, loop.Options{
 			RootDir:   rootDir,
 			TaskName:  taskName,
 			AgentName: runAgent,
@@ -84,7 +82,7 @@ var runCmd = &cobra.Command{
 		}
 		fmt.Printf("[looper run] PASS! Merge with: looper cleanup %s --merge\n", taskName)
 		return nil
-	},
+	}),
 }
 
 func init() {

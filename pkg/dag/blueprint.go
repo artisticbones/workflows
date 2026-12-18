@@ -95,11 +95,9 @@ func (b *Blueprint) Validate() error {
 		seen[id] = struct{}{}
 
 		for _, wp := range n.WriteSet {
-			norm, err := normalizeWritePath(wp)
-			if err != nil {
+			if _, err := normalizeWritePath(wp); err != nil {
 				return fmt.Errorf("node %q write_set entry %q: %w", id, wp, err)
 			}
-			_ = norm
 		}
 	}
 

@@ -1,6 +1,6 @@
 version: "1"
 name: "rate-limiter-module"
-base_branch: "main"
+# base_branch: "main"  # 可选，填写时必须与当前分支一致
 max_concurrency: 3
 
 nodes:

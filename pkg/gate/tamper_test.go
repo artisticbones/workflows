@@ -151,7 +151,7 @@ func TestGateRunner_FailsAndRestoresOnTamperedProtectedFile(t *testing.T) {
 	runner := NewGateRunner(repo, cfg, sb)
 
 	// Record initial baseline (simulating StartTask).
-	require.NoError(t, initTaskBaselines(repo, "tamper-task", cfg))
+	require.NoError(t, InitTaskBaselines(repo, "tamper-task", cfg))
 
 	// Tamper with protected app_test.go.
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "app_test.go"), []byte("package app\n// cheated\n"), 0o644))

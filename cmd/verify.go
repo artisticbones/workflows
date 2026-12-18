@@ -17,7 +17,7 @@ var (
 var verifyCmd = &cobra.Command{
 	Use:   "verify",
 	Short: "Run anti-cheat guard, multi-stage gates (unit/mock/smoke/e2e), and patch-loop rollback",
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: logged(func(cmd *cobra.Command, args []string) error {
 		res, err := gate.VerifyTask(cmd.Context(), workingDir(), verifyTask, verifyStage)
 		if err != nil {
 			return err
@@ -37,7 +37,7 @@ var verifyCmd = &cobra.Command{
 			return fmt.Errorf("verification decision: %s", res.Decision)
 		}
 		return nil
-	},
+	}),
 }
 
 func init() {

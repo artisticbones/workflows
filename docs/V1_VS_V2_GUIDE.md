@@ -70,7 +70,7 @@ looper cleanup feat-order --merge
 无需改动命令，v2 在底层自动新增以下运行态文件（位于 `<worktree>/.loop/state/<task>/`）：
 - `protected_hashes.json`：受保护文件 SHA-256 基线；
 - `ast_signatures.json`：导出接口/函数/方法 AST 签名基线；
-- `evidence.json`：原子替换写入，新增 `current_phase`、`protected_hashes`、`breaker_state`；
+- `evidence.json`：原子替换写入，新增 `current_phase`、`verified_commit`、`breaker_state`；
 - `trajectory.jsonl`：每轮门禁的奖励轨迹（`1.0` / `0.0` / `-1.0`）；
 - `REPORT.md`：在原有“完成情况 + 人工决策项（零建议方案）”基础上，自动追加 **“3. 防坑规则摘要（失败→成功对比蒸馏）”**。
 
@@ -97,7 +97,7 @@ MCP `loop_verify` 的返回 JSON 也会自动多出四个关键控制字段，�
 ```yaml
 version: "1"
 name: "rate-limiter-module"
-base_branch: "main"
+# base_branch: "main"  # 可选，必须与当前集成分支一致
 max_concurrency: 3
 
 nodes:
@@ -176,7 +176,7 @@ make verify-all   # 一键跑完以上全部门禁
    - 第 2 轮：`2026-12-17T10:00:02Z FAIL TestOrder (0.02s) 0xc00002`
    - 第 3 轮：`2026-12-17T10:00:03Z FAIL TestOrder (0.03s) 0xc00003`
 2. **v1 的表现**：原始文本每轮都不一样，会误以为“报错变了，还在推进”，白白烧掉所有 `max_rounds` 与 Token。
-3. **v2 的表现**：[pkg/loop/breaker.go](../pkg/loop/breaker.go) 剥离噪点后识别出 3 轮指纹完全相同，第 3 轮精准触发 `CIRCUIT_TRIPPED` 止损。
+3. 关闭普通任务可选的提前回滚规则后，[pkg/gate/breaker.go](../pkg/gate/breaker.go) 会将这三条日志归为同一指纹，在第三轮触发 `CIRCUIT_TRIPPED`。
 4. **快速体验命令**：
    ```bash
    go test -race -v -run "TestErrorFingerprint_IgnoresVolatileNoise|TestRun_TripsCircuitBreakerOnThreeIdenticalErrorFingerprints" ./pkg/loop/...

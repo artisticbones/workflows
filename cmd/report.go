@@ -17,7 +17,7 @@ var (
 var reportCmd = &cobra.Command{
 	Use:   "report",
 	Short: "Generate deterministic completion and human-decision REPORT.md (facts only, no suggested solutions)",
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: logged(func(cmd *cobra.Command, args []string) error {
 		rep, err := gate.GenerateTaskReport(cmd.Context(), workingDir(), reportTask)
 		if err != nil {
 			return err
@@ -28,7 +28,7 @@ var reportCmd = &cobra.Command{
 		fmt.Println(report.RenderMarkdown(rep))
 		fmt.Printf("[looper report] Written to %s\n", rep.ReportFile)
 		return nil
-	},
+	}),
 }
 
 func init() {

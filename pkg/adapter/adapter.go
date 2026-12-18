@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,21 +65,17 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 		return "", fmt.Errorf("resolve work directory %s: %w", workDir, err)
 	}
 
-	args := make([]string, 0, len(tpl))
-	hasPlaceholder := false
 	if isCodexCommand(agentName, tpl) {
-		args = codexCommandArgs(r.Config, configKey, absWorkDir, promptText, tpl)
-		hasPlaceholder = true
-	} else {
-		for _, part := range tpl {
-			if strings.Contains(part, promptPlaceholder) || strings.Contains(part, promptFilePlaceholder) || strings.Contains(part, workDirPlaceholder) {
-				hasPlaceholder = true
-			}
-			replaced := strings.ReplaceAll(part, promptPlaceholder, promptText)
-			replaced = strings.ReplaceAll(replaced, promptFilePlaceholder, absPromptFile)
-			replaced = strings.ReplaceAll(replaced, workDirPlaceholder, absWorkDir)
-			args = append(args, replaced)
+		tpl = codexTemplate(r.Config, configKey == "agents.audit_commands", tpl)
+	}
+	args := make([]string, len(tpl))
+	hasPrompt := false
+	expand := strings.NewReplacer(promptPlaceholder, promptText, promptFilePlaceholder, absPromptFile, workDirPlaceholder, absWorkDir)
+	for i, part := range tpl {
+		if strings.Contains(part, promptPlaceholder) || strings.Contains(part, promptFilePlaceholder) {
+			hasPrompt = true
 		}
+		args[i] = expand.Replace(part)
 	}
 
 	timeout := r.Config.Agents.Timeout()
@@ -88,7 +85,7 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 	cmd := exec.CommandContext(runCtx, args[0], args[1:]...)
 	cmd.Dir = workDir
 	cmd.WaitDelay = 500 * time.Millisecond
-	if !hasPlaceholder {
+	if !hasPrompt {
 		cmd.Stdin = bytes.NewReader(promptBytes)
 	} else {
 		cmd.Stdin = nil
@@ -109,6 +106,9 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 		}
 		return output, fmt.Errorf("agent %s failed: %w\noutput tail:\n%s", agentName, err, tail)
 	}
+	if configKey == "agents.audit_commands" {
+		return stdout.String(), nil
+	}
 	return joinOutput(stdout.String(), stderr.String()), nil
 }
 
@@ -120,26 +120,36 @@ func isCodexCommand(agentName string, tpl []string) bool {
 	return name == "codex" || name == "codex.exe" || name == "codex.cmd" || name == "codex.bat"
 }
 
-func codexCommandArgs(cfg *config.Config, configKey, workDir, prompt string, tpl []string) []string {
-	args := []string{tpl[0], "exec"}
-	if configKey == "agents.audit_commands" {
-		args = append(args, "--sandbox", "read-only")
-	} else if cfg.Agents.CodexDangerouslyBypassSandbox || containsArg(tpl, "--dangerously-bypass-approvals-and-sandbox") {
-		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
-	} else {
-		args = append(args, "--approve-for-me")
-	}
-	args = append(args, "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", workDir, prompt)
-	return args
-}
-
-func containsArg(args []string, want string) bool {
-	for _, arg := range args {
-		if arg == want {
-			return true
+// codexTemplate preserves user options while replacing legacy invocation and sandbox flags.
+func codexTemplate(cfg *config.Config, audit bool, tpl []string) []string {
+	bypass := cfg.Agents.CodexDangerouslyBypassSandbox || slices.Contains(tpl, "--dangerously-bypass-approvals-and-sandbox")
+	var extra []string
+	for i := 1; i < len(tpl); i++ {
+		arg := tpl[i]
+		key, _, inline := strings.Cut(arg, "=")
+		switch key {
+		case "exec", "--full-auto", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox", "--yolo",
+			"--ephemeral", "--skip-git-repo-check", "-", promptPlaceholder, promptFilePlaceholder:
+			continue
+		case "-C", "--cd", "--color":
+			if !inline {
+				i++
+			}
+		case "-s", "--sandbox":
+			if audit || bypass {
+				if !inline {
+					i++
+				}
+				continue
+			}
+			extra = append(extra, arg)
+		default:
+			extra = append(extra, arg)
 		}
 	}
-	return false
+	args := config.CodexCommand(audit, bypass, extra...)
+	args[0] = tpl[0]
+	return args
 }
 
 func tailLines(raw string, maxLines int) string {
