@@ -129,7 +129,7 @@ flowchart TD
 #### 6. `pkg/adapter` — 外部无头 Agent CLI 适配器
 - **文件**：`pkg/adapter/adapter.go`
 - **核心职责**：
-  - 模板包含 `{{PROMPT}}` 时展开提示正文，`{{PROMPT_FILE}}` 展开提示文件绝对路径。没有占位符时通过 stdin 传入正文，避免长提示超过 Windows 命令行长度限制。默认可写 Codex 命令为 `codex exec --sandbox workspace-write -`。
+  - 模板包含 `{{PROMPT}}` 时展开提示正文，`{{PROMPT_FILE}}` 展开提示文件绝对路径，`{{WORKDIR}}` 展开工作目录。没有占位符时通过 stdin 传入正文。默认可写 Codex 命令为 `codex exec --approve-for-me --ephemeral --skip-git-repo-check --color never -C <workdir> <prompt>`，Codex 调用保持 stdin 为空。
   - 修复与审查共用 `agents.timeout_sec`（每次调用默认 600 秒），各条门禁命令使用 `gates.timeout_sec`（默认 120 秒）。
   - 提供 `Execute`（读取 `agents.commands`）与 `ExecuteAudit`（读取 `agents.audit_commands`）两个显式入口，缺失配置时精确提示对应配置键。
 

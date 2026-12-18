@@ -559,6 +559,9 @@ func runShell(ctx context.Context, dir, command string, timeout time.Duration) (
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return buf.String(), fmt.Errorf("command timed out after %s: %w", timeout, runCtx.Err())
 	}
+	if runCtx.Err() != nil {
+		return buf.String(), runCtx.Err()
+	}
 	return buf.String(), err
 }
 

@@ -63,6 +63,15 @@ func initTaskBaselines(workDir, taskName string, cfg *config.Config) error {
 	return nil
 }
 
+// InitTaskBaselines records the protected-file hashes and exported Go
+// signatures used by subsequent DAG or loop gate checks.
+func InitTaskBaselines(workDir, taskName string, cfg *config.Config) error {
+	if cfg == nil {
+		return fmt.Errorf("gate config is required")
+	}
+	return initTaskBaselines(workDir, taskName, cfg)
+}
+
 // CleanupTask enforces the final merge gate when merge is true, then cleans up the task worktree.
 func CleanupTask(ctx context.Context, rootDir, taskName string, merge, force bool) error {
 	if merge {

@@ -145,6 +145,126 @@ func TestGitManager_WorktreeLifecycle(t *testing.T) {
 	}
 }
 
+func TestGitManager_CreateDAGReplacesSafeLeftovers(t *testing.T) {
+	t.Parallel()
+
+	repo := initTempGitRepo(t)
+	mgr := NewGitManager(repo)
+	ctx := context.Background()
+
+	const task = "dag-retry"
+	first, err := mgr.CreateDAG(ctx, task)
+	require.NoError(t, err)
+	second, err := mgr.CreateDAG(ctx, task)
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	require.DirExists(t, second)
+
+	// A failed process can leave the branch registered while its directory is
+	// gone. The next retry must remove just that registration.
+	require.NoError(t, os.RemoveAll(second))
+	third, err := mgr.CreateDAG(ctx, task)
+	require.NoError(t, err)
+	require.Equal(t, second, third)
+	require.DirExists(t, third)
+	require.NoError(t, mgr.Cleanup(ctx, task, false, true))
+
+	// An orphan branch at HEAD and an empty directory can also be reused.
+	_, err = runGit(ctx, repo, "branch", BranchName(task), "HEAD")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(first, 0o755))
+	fourth, err := mgr.CreateDAG(ctx, task)
+	require.NoError(t, err)
+	require.Equal(t, first, fourth)
+	require.NoError(t, mgr.Cleanup(ctx, task, false, true))
+}
+
+func TestGitManager_CreatePreservesExistingTasks(t *testing.T) {
+	t.Parallel()
+	for _, task := range []string{"ordinary", "dag-retry"} {
+		t.Run(task, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			mgr := NewGitManager(initTempGitRepo(t))
+			dir, err := mgr.Create(ctx, task)
+			require.NoError(t, err)
+			file := filepath.Join(dir, "notes.txt")
+			require.NoError(t, os.WriteFile(file, []byte("keep"), 0o644))
+			_, err = mgr.Create(ctx, task)
+			require.Error(t, err)
+			require.FileExists(t, file)
+			head, err := mgr.HeadCommit(ctx, dir)
+			require.NoError(t, err)
+			_, err = runGit(ctx, mgr.RootDir, "worktree", "remove", "--force", dir)
+			require.NoError(t, err)
+			_, err = mgr.Create(ctx, task)
+			require.Error(t, err)
+			ref, err := runGit(ctx, mgr.RootDir, "rev-parse", BranchName(task))
+			require.NoError(t, err)
+			require.Equal(t, head, strings.TrimSpace(ref))
+		})
+	}
+}
+
+func TestGitManager_CreateDAGPreservesUnsafeLeftovers(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"unregistered", "modified", "untracked", "ignored", "unmerged", "nonempty snapshot", "locked", "other path"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			mgr := NewGitManager(initTempGitRepo(t))
+			const task = "dag-retry"
+			dir := mgr.WorktreePath(task)
+			if mode == "nonempty snapshot" {
+				require.NoError(t, os.WriteFile(filepath.Join(mgr.RootDir, ".loop", "notes.txt"), []byte("keep"), 0o644))
+			}
+			if mode == "unregistered" {
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+			} else {
+				var err error
+				dir, err = mgr.CreateDAG(ctx, task)
+				require.NoError(t, err)
+			}
+			file := filepath.Join(dir, "notes.txt")
+			switch mode {
+			case "modified":
+				file = filepath.Join(dir, "foo_test.go")
+			case "ignored":
+				require.NoError(t, os.WriteFile(filepath.Join(mgr.RootDir, ".git", "info", "exclude"), []byte("notes.txt\n"), 0o644))
+			case "other path":
+				mgr.WorktreeDir = ".loop/elsewhere"
+				require.NoError(t, os.MkdirAll(filepath.Dir(mgr.WorktreePath(task)), 0o755))
+			case "locked":
+				_, err := runGit(ctx, mgr.RootDir, "worktree", "lock", dir)
+				require.NoError(t, err)
+			}
+			switch mode {
+			case "nonempty snapshot":
+				file = filepath.Join(dir, ".loop", "notes.txt")
+			case "locked", "other path":
+				file = filepath.Join(dir, "foo_test.go")
+			default:
+				require.NoError(t, os.WriteFile(file, []byte("keep"), 0o644))
+			}
+			if mode == "unmerged" {
+				require.NoError(t, mgr.Checkpoint(ctx, dir, "keep this commit"))
+			}
+			before, err := os.ReadFile(file)
+			require.NoError(t, err)
+			_, err = mgr.CreateDAG(ctx, task)
+			require.Error(t, err)
+			after, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			if mode != "unregistered" {
+				found, err := mgr.FindWorktree(ctx, task)
+				require.NoError(t, err)
+				require.NotEmpty(t, found)
+			}
+		})
+	}
+}
+
 func TestWorktreeLocations(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"default", "legacy", "absolute", "nested"} {

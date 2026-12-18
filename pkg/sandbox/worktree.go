@@ -2,8 +2,10 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -38,9 +40,18 @@ func (m *GitManager) WorktreePath(task string) string {
 }
 
 // preparePath excludes only the new task directory, never a shared parent.
-func (m *GitManager) preparePath(ctx context.Context, path string) error {
-	if _, err := os.Lstat(path); err == nil {
-		return fmt.Errorf("worktree path already exists: %s", path)
+func (m *GitManager) preparePath(ctx context.Context, path string, allowEmptyDir bool) error {
+	if info, err := os.Lstat(path); err == nil {
+		if !allowEmptyDir || !info.IsDir() {
+			return fmt.Errorf("worktree path already exists: %s", path)
+		}
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return err
+		}
+		if len(entries) != 0 {
+			return fmt.Errorf("preserving non-empty worktree directory %s", path)
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -83,9 +94,115 @@ func (m *GitManager) preparePath(ctx context.Context, path string) error {
 	return f.Close()
 }
 
+// prepareDAGRetry returns whether an existing branch is safe to reset. Never
+// prune unrelated registrations or force-remove files from a previous attempt.
+func (m *GitManager) prepareDAGRetry(ctx context.Context, task, path string) (bool, error) {
+	branch := BranchName(task)
+	exists, err := m.branchExists(ctx, branch)
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		if err := m.checkDAGBranch(ctx, branch); err != nil {
+			return false, err
+		}
+	}
+	registered, err := m.registeredWorktree(ctx, task)
+	if err != nil {
+		return false, err
+	}
+	if registered == "" {
+		// Git can reuse an empty directory. Leave everything else untouched.
+		return exists, nil
+	}
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	if info != nil && !info.IsDir() {
+		return false, fmt.Errorf("refusing to replace non-directory DAG path %s", path)
+	}
+	// Git may expand Windows short paths. Compare parents even if the old
+	// checkout was deleted and only its registration remains.
+	if path != registered {
+		want, err := os.Stat(filepath.Dir(path))
+		if err != nil {
+			return false, err
+		}
+		got, err := os.Stat(filepath.Dir(registered))
+		if err != nil {
+			return false, err
+		}
+		if !os.SameFile(want, got) || filepath.Base(path) != filepath.Base(registered) {
+			return false, fmt.Errorf("refusing to replace DAG worktree at another path: %s", registered)
+		}
+	}
+	if info != nil {
+		if err := m.checkOwner(ctx, registered); err != nil {
+			return false, err
+		}
+		status, err := runGit(ctx, registered, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
+		if err != nil {
+			return false, err
+		}
+		if status != "" {
+			return false, fmt.Errorf("preserving DAG worktree %s with local changes or ignored files", registered)
+		}
+	}
+	if _, err := runGit(ctx, m.RootDir, "worktree", "remove", registered); err != nil {
+		return false, fmt.Errorf("remove stale DAG worktree %s: %w", registered, err)
+	}
+	return exists, nil
+}
+
+// checkDAGBranch allows merged history or one empty Looper snapshot. A snapshot
+// containing files synced from .loop may be the only copy of those changes.
+func (m *GitManager) checkDAGBranch(ctx context.Context, branch string) error {
+	ref := "refs/heads/" + branch
+	out, err := runGit(ctx, m.RootDir, "log", "-2", "--format=%P%x00%s", "HEAD.."+ref, "--")
+	if err != nil {
+		return err
+	}
+	if out == "" {
+		return nil
+	}
+	parent, subject, ok := strings.Cut(strings.TrimSuffix(out, "\n"), "\x00")
+	if ok && parent != "" && !strings.Contains(parent, " ") && subject == initialSnapshot {
+		if _, err := runGit(ctx, m.RootDir, "diff", "--quiet", "--ignore-submodules=none", parent, ref, "--"); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("preserving DAG branch %s with unmerged commits", branch)
+}
+
+func (m *GitManager) branchExists(ctx context.Context, branch string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	cmd.Dir = m.RootDir
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, fmt.Errorf("check task branch %s: %w", branch, err)
+	}
+	return true, nil
+}
+
 // FindWorktree resolves a task from this repository's linked worktrees, even
 // after a directory configuration change. An empty result means no active task.
 func (m *GitManager) FindWorktree(ctx context.Context, task string) (string, error) {
+	dir, err := m.registeredWorktree(ctx, task)
+	if err != nil || dir == "" {
+		return "", err
+	}
+	if err := m.checkOwner(ctx, dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// registeredWorktree looks up the Git registration even if the directory is gone.
+func (m *GitManager) registeredWorktree(ctx context.Context, task string) (string, error) {
 	if err := ValidateTaskName(task); err != nil {
 		return "", err
 	}
@@ -103,9 +220,6 @@ func (m *GitManager) FindWorktree(ctx context.Context, task string) (string, err
 			dir := filepath.Clean(strings.TrimPrefix(fields[0], "worktree "))
 			if i == 0 || !filepath.IsAbs(dir) || !(strings.HasSuffix(filepath.ToSlash(dir), "/"+task) || strings.HasSuffix(filepath.ToSlash(dir), "/wt-"+task)) {
 				return "", fmt.Errorf("refusing unexpected task worktree %q", dir)
-			}
-			if err := m.checkOwner(ctx, dir); err != nil {
-				return "", err
 			}
 			return dir, nil
 		}

@@ -3,6 +3,7 @@ package dag
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/artisticbones/workflows/pkg/config"
 )
 
 func TestLoadBlueprint_ExampleFile(t *testing.T) {
@@ -323,4 +326,121 @@ func TestScheduler_WorktreeExecutionAndAutoMerge(t *testing.T) {
 	require.FileExists(t, filepath.Join(repo, "pkg", "a", "a.txt"))
 	require.FileExists(t, filepath.Join(repo, "pkg", "b", "b.txt"))
 	require.FileExists(t, filepath.Join(repo, "pkg", "c", "c.txt"))
+}
+
+type recordingAgent struct {
+	calls  int
+	prompt string
+	write  func(string) error
+}
+
+func (a *recordingAgent) Execute(_ context.Context, _, workDir, promptFile string) (string, error) {
+	raw, err := os.ReadFile(promptFile)
+	if err != nil {
+		return "", err
+	}
+	a.calls++
+	a.prompt = string(raw)
+	if a.write != nil {
+		if err := a.write(workDir); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("agent attempt %d", a.calls), nil
+}
+
+func TestScheduler_AgentLoopUsesUnifiedGate(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test User")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# agent dag\n"), 0o644))
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "initial commit")
+	// Simulate an interrupted run leaving only the node branch behind.
+	gitRun("branch", "loop/dag-N1_AGENT", "HEAD")
+
+	gateCmd := "if exist fixed.txt (exit /b 0) else (exit /b 1)"
+	if runtime.GOOS != "windows" {
+		gateCmd = "if [ -f fixed.txt ]; then exit 0; else exit 1; fi"
+	}
+	agent := &recordingAgent{write: func(workDir string) error {
+		return os.WriteFile(filepath.Join(workDir, "fixed.txt"), []byte("fixed\n"), 0o644)
+	}}
+	result, err := NewScheduler(Options{
+		RootDir:     repo,
+		Config:      config.DefaultConfig(),
+		AgentName:   "test-agent",
+		AgentRunner: agent,
+	}).Run(context.Background(), &Blueprint{
+		Version: "1",
+		Name:    "agent-dag",
+		Nodes: []NodeSpec{{
+			ID:          "N1_AGENT",
+			Description: "create the fixed marker",
+			WriteSet:    []string{"fixed.txt"},
+			GateCmd:     gateCmd,
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Nodes, 1)
+	require.Equal(t, 1, agent.calls)
+	require.Contains(t, agent.prompt, "create the fixed marker")
+	require.Contains(t, agent.prompt, "fixed.txt")
+	require.Contains(t, agent.prompt, gateCmd)
+	require.FileExists(t, filepath.Join(repo, "fixed.txt"))
+}
+
+func TestScheduler_CircuitBreakerTripsAfterRepeatedGateFailures(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test User")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# breaker dag\n"), 0o644))
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "initial commit")
+
+	gateCmd := "echo repeated-error & exit /b 1"
+	if runtime.GOOS != "windows" {
+		gateCmd = "echo repeated-error; exit 1"
+	}
+	agent := &recordingAgent{}
+	_, err := NewScheduler(Options{
+		RootDir:     repo,
+		Config:      config.DefaultConfig(),
+		AgentName:   "test-agent",
+		AgentRunner: agent,
+	}).Run(context.Background(), &Blueprint{
+		Version: "1",
+		Name:    "breaker-dag",
+		Nodes: []NodeSpec{{
+			ID:      "N1_BREAKER",
+			GateCmd: gateCmd,
+		}},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "circuit breaker tripped")
+	require.Equal(t, 3, agent.calls)
 }
