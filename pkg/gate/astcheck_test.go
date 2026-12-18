@@ -225,3 +225,73 @@ func TestGateRunner_BlocksOnASTAntiCheatViolation(t *testing.T) {
 	require.Contains(t, res.ErrorTail, "[astcheck violation]")
 	require.Contains(t, res.ErrorTail, "PANIC_TODO")
 }
+
+func TestASTCheck_SyntaxErrorDoesNotFalseReportSignatureRemoved(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "app.go")
+	require.NoError(t, os.WriteFile(srcPath, []byte("package app\n\nfunc Exported() int { return 1 }\n"), 0o644))
+
+	cfg := config.DefaultConfig()
+	runner := NewGateRunner(dir, cfg, nil)
+
+	// Round 1 establishes baseline.
+	v1, err := runner.runASTCheck("syntax-task", nil)
+	require.NoError(t, err)
+	require.Empty(t, v1)
+
+	// Introduce a syntax error in app.go: runASTCheck must NOT report SIGNATURE_REMOVED.
+	require.NoError(t, os.WriteFile(srcPath, []byte("package app\n\nfunc Exported() int {\n"), 0o644))
+	v2, err := runner.runASTCheck("syntax-task", nil)
+	require.NoError(t, err)
+	require.Empty(t, v2)
+}
+
+func TestASTCheck_SkipCallOnlyFlagsTestingReceivers(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	src := `package app
+
+import "testing"
+
+type iter struct{}
+func (iter) Skip() {}
+
+func helper(tb testing.TB) {
+	tb.Skipf("not allowed")
+}
+
+func TestSkipFiltering(t *testing.T) {
+	var it iter
+	it.Skip()
+	t.Skip("blocked")
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "filter_test.go"), []byte(src), 0o644))
+
+	violations, err := ScanAntiCheat(dir, []string{"filter_test.go"})
+	require.NoError(t, err)
+	require.Len(t, violations, 2)
+	for _, v := range violations {
+		require.Equal(t, ASTViolationTestSkip, v.Kind)
+	}
+}
+
+func FuzzScanAntiCheat(f *testing.F) {
+	f.Add("package app\nimport \"testing\"\nfunc TestX(t *testing.T) { t.Skip(\"x\") }\n")
+	f.Add("package app\nfunc Work() { panic(\"TODO\") }\n")
+	f.Add("package app\n//nolint\nfunc Bad() {}\n")
+	f.Add("package broken\nfunc (\n")
+
+	f.Fuzz(func(t *testing.T, src string) {
+		dir := t.TempDir()
+		name := "fuzz_test.go"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatalf("write fuzz file: %v", err)
+		}
+		_, err := ScanAntiCheat(dir, []string{name})
+		require.NoError(t, err)
+	})
+}

@@ -78,7 +78,13 @@ func LoadSignatureBaseline(workDir, taskName string) (map[string]string, error) 
 // SnapshotExportedSignatures walks non-test Go source files in workDir and extracts canonical
 // signatures for all exported functions, methods, and interface declarations.
 func SnapshotExportedSignatures(workDir string) (map[string]string, error) {
+	sigs, _, err := snapshotExportedSignaturesWithInvalid(workDir)
+	return sigs, err
+}
+
+func snapshotExportedSignaturesWithInvalid(workDir string) (map[string]string, map[string]bool, error) {
 	sigs := make(map[string]string)
+	invalidPkgs := make(map[string]bool)
 	fset := token.NewFileSet()
 
 	err := filepath.Walk(workDir, func(path string, info os.FileInfo, walkErr error) error {
@@ -100,13 +106,15 @@ func SnapshotExportedSignatures(workDir string) (map[string]string, error) {
 			return nil
 		}
 
+		pkgDir := filepath.ToSlash(filepath.Dir(rel))
 		fileNode, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
-			// Skip unparseable files during snapshot; syntax errors will be caught by go test/vet.
+			// Record package as syntactically invalid so CompareSignatureBaseline does not
+			// misreport syntax errors as SIGNATURE_REMOVED; compiler/test stage reports syntax errors.
+			invalidPkgs[pkgDir] = true
 			return nil
 		}
 
-		pkgDir := filepath.ToSlash(filepath.Dir(rel))
 		for _, decl := range fileNode.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
@@ -142,14 +150,18 @@ func SnapshotExportedSignatures(workDir string) (map[string]string, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("snapshot exported Go signatures: %w", err)
+		return nil, nil, fmt.Errorf("snapshot exported Go signatures: %w", err)
 	}
-	return sigs, nil
+	return sigs, invalidPkgs, nil
 }
 
 // CompareSignatureBaseline detects removed or modified exported interfaces and function signatures.
 // Adding new exported symbols is permitted.
 func CompareSignatureBaseline(baseline, current map[string]string) []ASTViolation {
+	return compareSignatureBaselineFiltered(baseline, current, nil)
+}
+
+func compareSignatureBaselineFiltered(baseline, current map[string]string, skipPkgs map[string]bool) []ASTViolation {
 	if len(baseline) == 0 {
 		return nil
 	}
@@ -162,6 +174,11 @@ func CompareSignatureBaseline(baseline, current map[string]string) []ASTViolatio
 
 	var violations []ASTViolation
 	for _, key := range keys {
+		if len(skipPkgs) > 0 {
+			if pkgDir, _, ok := strings.Cut(key, ":"); ok && skipPkgs[pkgDir] {
+				continue
+			}
+		}
 		want := baseline[key]
 		got, ok := current[key]
 		if !ok {
@@ -219,6 +236,7 @@ func ScanAntiCheat(workDir string, relFiles []string) ([]ASTViolation, error) {
 
 		// 2. Scan AST calls for panic("TODO...") and t.Skip / t.Skipf / t.SkipNow.
 		isTestFile := strings.HasSuffix(rel, "_test.go")
+		testingIdents := collectTestingIdents(fileNode)
 		ast.Inspect(fileNode, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
@@ -235,7 +253,7 @@ func ScanAntiCheat(workDir string, relFiles []string) ([]ASTViolation, error) {
 				return true
 			}
 			if isTestFile {
-				if skipName, ok := matchTestSkipCall(call); ok {
+				if skipName, ok := matchTestSkipCall(call, testingIdents); ok {
 					pos := fset.Position(call.Pos())
 					violations = append(violations, ASTViolation{
 						File:   rel,
@@ -391,17 +409,94 @@ func isPanicTODO(call *ast.CallExpr) bool {
 	return strings.Contains(strings.ToUpper(val), "TODO")
 }
 
-func matchTestSkipCall(call *ast.CallExpr) (string, bool) {
+func collectTestingIdents(file *ast.File) map[string]bool {
+	testingPkg := "testing"
+	for _, imp := range file.Imports {
+		if imp.Path == nil {
+			continue
+		}
+		if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "testing" {
+			if imp.Name != nil && imp.Name.Name != "" && imp.Name.Name != "_" && imp.Name.Name != "." {
+				testingPkg = imp.Name.Name
+			}
+			break
+		}
+	}
+
+	idents := make(map[string]bool)
+	recordFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if !isTestingTypeExpr(field.Type, testingPkg) {
+				continue
+			}
+			for _, name := range field.Names {
+				if name != nil && name.Name != "" {
+					idents[name.Name] = true
+				}
+			}
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch fn := n.(type) {
+		case *ast.FuncDecl:
+			if fn.Type != nil {
+				recordFields(fn.Type.Params)
+			}
+		case *ast.FuncLit:
+			if fn.Type != nil {
+				recordFields(fn.Type.Params)
+			}
+		}
+		return true
+	})
+	return idents
+}
+
+func isTestingTypeExpr(expr ast.Expr, testingPkg string) bool {
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return false
+	}
+	pkgIdent, ok := sel.X.(*ast.Ident)
+	if !ok || pkgIdent.Name != testingPkg {
+		return false
+	}
+	switch sel.Sel.Name {
+	case "T", "B", "F", "TB":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchTestSkipCall(call *ast.CallExpr, testingIdents map[string]bool) (string, bool) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok || sel.Sel == nil {
 		return "", false
 	}
 	switch sel.Sel.Name {
 	case "Skip", "Skipf", "SkipNow":
-		return sel.Sel.Name, true
 	default:
 		return "", false
 	}
+	switch recv := sel.X.(type) {
+	case *ast.Ident:
+		if testingIdents[recv.Name] {
+			return sel.Sel.Name, true
+		}
+	case *ast.CallExpr:
+		// Support testify suite style: s.T().Skip(...)
+		if subSel, ok := recv.Fun.(*ast.SelectorExpr); ok && subSel.Sel != nil && subSel.Sel.Name == "T" {
+			return sel.Sel.Name, true
+		}
+	}
+	return "", false
 }
 
 func formatASTViolations(violations []ASTViolation) string {

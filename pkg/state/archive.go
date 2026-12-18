@@ -22,8 +22,8 @@ func archiveFile(name string) bool {
 // becomes visible in runs/ only after all files have been written. Old runs never
 // participate in Load, resume, or merge checks.
 func Archive(root, workDir, task string) (string, error) {
-	if !filepath.IsLocal(task) || task == "." {
-		return "", fmt.Errorf("invalid task path %q", task)
+	if err := validateTaskPath(task); err != nil {
+		return "", err
 	}
 	rel := filepath.Dir(EvidencePath(".", task))
 	work, err := os.OpenRoot(workDir)
@@ -90,8 +90,8 @@ func Archive(root, workDir, task string) (string, error) {
 
 // LatestArchive returns the most recently published run, or an empty path.
 func LatestArchive(root, task string) (string, error) {
-	if !filepath.IsLocal(task) || task == "." {
-		return "", fmt.Errorf("invalid task path %q", task)
+	if err := validateTaskPath(task); err != nil {
+		return "", err
 	}
 	runs := filepath.Join(filepath.Dir(EvidencePath(root, task)), "runs")
 	entries, err := os.ReadDir(runs)

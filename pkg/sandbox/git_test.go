@@ -79,6 +79,14 @@ func TestGitManager_GuardProtected(t *testing.T) {
 			patterns:     []string{`_test\.go$`},
 			wantViolated: []string{"new_test.go"},
 		},
+		{
+			name:         "AC-02d removes newly added untracked protected test file",
+			modifyFile:   "untracked_test.go",
+			stage:        false,
+			newFile:      true,
+			patterns:     []string{`_test\.go$`},
+			wantViolated: []string{"untracked_test.go"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -313,7 +321,7 @@ func TestWorktreeIsolation(t *testing.T) {
 	repo := initTempGitRepo(t)
 	mgr := NewGitManager(repo)
 	ctx := t.Context()
-	for _, task := range []string{"", "..", "../outside", "a/../../escape", "a/../b"} {
+	for _, task := range []string{"", "..", "../outside", "a/../../escape", "a/../b", "a..b", "a~1", "bad name", ".hidden", "foo.lock", "foo/.bar", "foo.lock/bar", "foo/bar."} {
 		_, err := mgr.Create(ctx, task)
 		require.Error(t, err)
 	}

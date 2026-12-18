@@ -187,3 +187,27 @@ func TestArchiveFailureLeavesWorktreeIntact(t *testing.T) {
 	require.FileExists(t, filepath.Join(dir, "new.txt"))
 	require.NoFileExists(t, filepath.Join(repo, "new.txt"))
 }
+
+func TestDAGEnforcesDeclaredWriteSet(t *testing.T) {
+	t.Parallel()
+	repo := evidenceRepo(t)
+	agent := &recordingAgent{}
+	agent.write = func(dir string) error {
+		if agent.calls == 1 {
+			return os.WriteFile(filepath.Join(dir, "outside.txt"), []byte("out of scope\n"), 0o644)
+		}
+		if err := os.Remove(filepath.Join(dir, "outside.txt")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "example.go"), []byte("package example\n// scoped\n"), 0o644)
+	}
+	_, err := NewScheduler(Options{RootDir: repo, AgentRunner: agent}).Run(t.Context(), &Blueprint{
+		Nodes: []NodeSpec{{ID: "scoped", WriteSet: []string{"example.go"}, GateCmd: "echo ok"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, agent.calls)
+	_, ev := archivedNode(t, repo, "scoped")
+	require.Len(t, ev.History, 2)
+	require.Equal(t, "write_set", ev.History[0].FailureKind)
+	require.True(t, ev.History[1].Passed)
+}

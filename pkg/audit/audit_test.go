@@ -241,3 +241,45 @@ func TestRun_IsolatedTempDirAndAuditCommandsEnforcement(t *testing.T) {
 	_, statErr := os.Stat(filepath.Join(dir, "touched.txt"))
 	require.True(t, os.IsNotExist(statErr), "audit agent must not modify target project directory")
 }
+
+type fakeAuditExecutor struct {
+	called   bool
+	agent    string
+	out      string
+	promptOK bool
+}
+
+func (f *fakeAuditExecutor) ExecuteAudit(_ context.Context, agentName, _, promptFile string) (string, error) {
+	f.called = true
+	f.agent = agentName
+	raw, err := os.ReadFile(promptFile)
+	if err != nil {
+		return "", err
+	}
+	f.promptOK = strings.Contains(string(raw), "````text\n")
+	return f.out, nil
+}
+
+func TestRun_UsesInjectedAuditExecutorAndDynamicFence(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	_, err := config.InitWithOptions(dir, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+	// Write a SPEC containing triple backticks to verify dynamic 4-backtick fencing.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".loop", "SPEC.md"), []byte("# SPEC\n```go\nfunc Foo() {}\n```\n"), 0o644))
+
+	stub := &fakeAuditExecutor{
+		out: `{"has_high_risk":false,"findings":[]}`,
+	}
+	rep, err := Run(context.Background(), dir, Options{
+		AgentName:   "custom-audit",
+		AuditRunner: stub,
+	})
+	require.NoError(t, err)
+	require.True(t, stub.called)
+	require.Equal(t, "custom-audit", stub.agent)
+	require.True(t, stub.promptOK, "prompt containing triple backticks must use a longer enclosing fence")
+	require.False(t, rep.HasHighRisk)
+	require.Empty(t, rep.Findings)
+}

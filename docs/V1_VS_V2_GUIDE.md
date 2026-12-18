@@ -138,6 +138,11 @@ make cross-build  # Windows + Linux 双平台交叉编译校验
 make verify-all   # 一键跑完以上全部门禁
 ```
 
+> **Windows 提示**：若本机使用较新版 MinGW-w64/GCC 直接执行 `go test -race` 触发 `ThreadSanitizer failed to allocate ... (error code: 87)`，可通过 `make test-race`（已按 Windows 自动附加兼容参数）或显式传参运行：
+> ```powershell
+> go test -race -count=1 -ldflags="-extldflags=-Wl,--disable-high-entropy-va,--disable-dynamicbase" ./...
+> ```
+
 ---
 
 ## 二、怎么知道程序真的变得更强壮了？

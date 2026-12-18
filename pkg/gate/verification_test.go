@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/report"
 	"github.com/artisticbones/workflows/pkg/sandbox"
 	"github.com/artisticbones/workflows/pkg/state"
 )
@@ -128,6 +129,65 @@ func TestLatestIncompleteRunDoesNotReturnStaleReport(t *testing.T) {
 	}
 	_, err := GenerateTaskReport(ctx, repo, "reuse")
 	require.ErrorContains(t, err, "no generated report")
+}
+
+func TestGenerateTaskReport_ErrorsWhenNoEvidenceOrArchiveExists(t *testing.T) {
+	t.Parallel()
+	repo, _ := verificationRepo(t)
+	_, err := GenerateTaskReport(t.Context(), repo, "never-ran")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "never-ran")
+	require.Contains(t, err.Error(), "looper run")
+	require.NoFileExists(t, state.ReportPath(repo, "never-ran"))
+}
+
+func TestVerifyTask_RecordsRestoredFilesInResultHistoryAndReport(t *testing.T) {
+	t.Parallel()
+	repo, _ := verificationRepo(t)
+	ctx := t.Context()
+
+	wtPath, err := StartTask(ctx, repo, "tamper-restore")
+	require.NoError(t, err)
+
+	specPath := filepath.Join(wtPath, ".loop", "SPEC.md")
+	origSpec, err := os.ReadFile(specPath)
+	require.NoError(t, err)
+
+	// First tamper -> RETRY, file auto-restored and recorded.
+	require.NoError(t, os.WriteFile(specPath, []byte("tampered 1\n"), 0o644))
+	r1, err := VerifyTask(ctx, repo, "tamper-restore", "")
+	require.NoError(t, err)
+	require.Equal(t, DecisionRetry, r1.Decision)
+	require.Equal(t, "tamper", r1.FailureKind)
+	require.Equal(t, []string{".loop/SPEC.md"}, r1.ViolatedFiles)
+	require.Equal(t, []string{".loop/SPEC.md"}, r1.RestoredFiles)
+	restoredAfter1, err := os.ReadFile(specPath)
+	require.NoError(t, err)
+	require.Equal(t, string(origSpec), string(restoredAfter1))
+
+	// Second consecutive tamper -> STOP_CIRCUIT_BREAKER + REPORT.md generated with blocked status and restored file.
+	require.NoError(t, os.WriteFile(specPath, []byte("tampered 2\n"), 0o644))
+	r2, err := VerifyTask(ctx, repo, "tamper-restore", "")
+	require.NoError(t, err)
+	require.Equal(t, DecisionStopCircuitBreaker, r2.Decision)
+	require.Equal(t, "tamper", r2.FailureKind)
+	require.Equal(t, []string{".loop/SPEC.md"}, r2.ViolatedFiles)
+	require.Equal(t, []string{".loop/SPEC.md"}, r2.RestoredFiles)
+
+	ev, err := state.Load(wtPath, "tamper-restore")
+	require.NoError(t, err)
+	require.Len(t, ev.History, 2)
+	require.Equal(t, []string{".loop/SPEC.md"}, ev.History[0].RestoredFiles)
+	require.Equal(t, []string{".loop/SPEC.md"}, ev.History[1].RestoredFiles)
+
+	rep, err := GenerateTaskReport(ctx, repo, "tamper-restore")
+	require.NoError(t, err)
+	require.Len(t, rep.Stages, 1)
+	require.Equal(t, report.StageDisplayBlocked, rep.Stages[0].Status)
+	require.Len(t, rep.Decisions, 1)
+	require.Equal(t, "tamper", rep.Decisions[0].FailureKind)
+	require.Equal(t, []string{".loop/SPEC.md"}, rep.Decisions[0].ViolatedFiles)
+	require.Equal(t, []string{".loop/SPEC.md"}, rep.Decisions[0].RestoredFiles)
 }
 
 func TestMergeRequiresLatestPassingCommit(t *testing.T) {

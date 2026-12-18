@@ -323,6 +323,7 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 	// Capture the checkout before the agent can commit or change anything.
 	finalCtx := context.WithoutCancel(ctx)
 	gateRunner := gate.NewGateRunner(wtPath, gateCfg, sb)
+	gateRunner.AllowedWriteSet = node.WriteSet
 	gateRunner.DeferReport = true
 	base, runErr := gateRunner.InitWorktree(finalCtx, taskName)
 	var output string
@@ -372,13 +373,13 @@ func saveExecution(ctx context.Context, sb *sandbox.GitManager, dir, task, base 
 	execution.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	switch {
 	case errors.Is(runErr, context.Canceled):
-		execution.Status = "canceled"
+		execution.Status = state.ExecStatusCanceled
 	case errors.Is(runErr, context.DeadlineExceeded):
-		execution.Status = "timeout"
+		execution.Status = state.ExecStatusTimeout
 	case runErr != nil:
-		execution.Status = "failed"
+		execution.Status = state.ExecStatusFailed
 	default:
-		execution.Status = "gate_passed"
+		execution.Status = state.ExecStatusGatePassed
 		execution.FailurePhase = ""
 	}
 	files, err := sb.ChangedFiles(ctx, dir, base)

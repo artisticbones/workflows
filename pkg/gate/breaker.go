@@ -15,9 +15,9 @@ import (
 
 const (
 	// BreakerStatusOK indicates the circuit breaker is closed and execution may continue.
-	BreakerStatusOK = "OK"
+	BreakerStatusOK = state.BreakerStatusOK
 	// BreakerStatusTripped indicates the circuit breaker tripped and halted execution.
-	BreakerStatusTripped = "CIRCUIT_TRIPPED"
+	BreakerStatusTripped = state.BreakerStatusTripped
 
 	// DefaultSameErrorLimit is the number of consecutive identical error fingerprints that trips the breaker.
 	DefaultSameErrorLimit = 3

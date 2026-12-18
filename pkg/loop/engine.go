@@ -22,18 +22,25 @@ import (
 
 const resumeNoticeHeader = "## Resume Notice\nPrevious agent execution was interrupted before finishing. Inspect existing changes in this worktree and continue completing the fix.\n\n"
 
+// AgentExecutor invokes a coding agent inside a task worktree with a prompt file.
+type AgentExecutor interface {
+	Execute(ctx context.Context, agentName, workDir, promptFile string) (string, error)
+}
+
 // Options configures one outer-loop execution.
 type Options struct {
 	RootDir   string
 	TaskName  string
 	AgentName string
 	Logger    log.Logger
+	// AgentRunner optionally overrides the default adapter.Runner.
+	AgentRunner AgentExecutor
 }
 
 type loopRunner struct {
 	logger      log.Logger
 	cfg         *config.Config
-	agentRunner *adapter.Runner
+	agentRunner AgentExecutor
 	wtPath      string
 	opts        Options
 }
@@ -55,6 +62,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	sb := sandbox.NewGitManager(opts.RootDir)
+	sb.WorktreeDir = cfg.Sandbox.WorktreeDir
 	wtPath, err := sb.FindWorktree(ctx, opts.TaskName)
 	if err != nil {
 		return err
@@ -69,10 +77,14 @@ func Run(ctx context.Context, opts Options) error {
 
 	_ = level.Info(logger).Log("msg", "worktree ready", "task", opts.TaskName, "worktree", wtPath, "reused", reused)
 	gateRunner := gate.NewGateRunner(wtPath, cfg, sb)
+	agentRunner := opts.AgentRunner
+	if agentRunner == nil {
+		agentRunner = adapter.NewRunner(cfg)
+	}
 	lr := &loopRunner{
 		logger:      logger,
 		cfg:         cfg,
-		agentRunner: adapter.NewRunner(cfg),
+		agentRunner: agentRunner,
 		wtPath:      wtPath,
 		opts:        opts,
 	}

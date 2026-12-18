@@ -36,7 +36,16 @@ var runCmd = &cobra.Command{
 				return fmt.Errorf("cannot pass positional <task> together with --blueprint")
 			}
 			if !filepath.IsAbs(bpPath) {
-				if _, statErr := os.Stat(bpPath); os.IsNotExist(statErr) {
+				if cmd.Flags().Changed("dir") {
+					candidate := filepath.Join(rootDir, bpPath)
+					if _, statErr := os.Stat(candidate); statErr == nil || os.IsNotExist(statErr) {
+						if statErr == nil {
+							bpPath = candidate
+						} else if _, cwdErr := os.Stat(bpPath); os.IsNotExist(cwdErr) {
+							bpPath = candidate
+						}
+					}
+				} else if _, statErr := os.Stat(bpPath); os.IsNotExist(statErr) {
 					bpPath = filepath.Join(rootDir, bpPath)
 				}
 			}

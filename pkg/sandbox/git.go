@@ -192,6 +192,9 @@ func (m *GitManager) ChangedFiles(ctx context.Context, worktreePath, sinceCommit
 
 // FileHistory reports whether file already existed at baseCommit (historical code) and its last commit summary.
 func (m *GitManager) FileHistory(ctx context.Context, worktreePath, baseCommit, file string) (bool, string) {
+	if m == nil {
+		return false, ""
+	}
 	ref := strings.TrimSpace(baseCommit)
 	if ref == "" {
 		ref = "HEAD"
@@ -226,13 +229,18 @@ func (m *GitManager) GuardProtected(ctx context.Context, worktreePath string, pa
 	if err != nil {
 		return nil, fmt.Errorf("git diff --cached: %w", err)
 	}
+	untrackedOut, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files: %w", err)
+	}
 
+	statePrefix := config.LoopDirName + "/state/"
 	seen := make(map[string]struct{})
 	var candidates []string
-	for _, raw := range []string{unstagedOut, stagedOut} {
+	for _, raw := range []string{unstagedOut, stagedOut, untrackedOut} {
 		for _, line := range strings.Split(raw, "\n") {
 			file := strings.TrimSpace(line)
-			if file == "" {
+			if file == "" || strings.HasPrefix(filepath.ToSlash(file), statePrefix) {
 				continue
 			}
 			if _, ok := seen[file]; !ok {

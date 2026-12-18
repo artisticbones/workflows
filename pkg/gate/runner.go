@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path"
+	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -16,29 +19,40 @@ import (
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 
+	"github.com/artisticbones/workflows/internal/executil"
 	"github.com/artisticbones/workflows/internal/runlog"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/report"
-	"github.com/artisticbones/workflows/pkg/sandbox"
 	"github.com/artisticbones/workflows/pkg/state"
 )
+
+// Sandbox defines the narrow set of Git worktree and history operations required by GateRunner.
+// *sandbox.GitManager satisfies this interface.
+type Sandbox interface {
+	HeadCommit(ctx context.Context, worktreePath string) (string, error)
+	GuardProtected(ctx context.Context, worktreePath string, patterns []string) ([]string, error)
+	ChangedFiles(ctx context.Context, worktreePath, sinceCommit string) ([]string, error)
+	Checkpoint(ctx context.Context, worktreePath, msg string) error
+	RollbackToCommit(ctx context.Context, worktreePath, commit string) error
+	FileHistory(ctx context.Context, worktreePath, baseCommit, file string) (bool, string)
+}
 
 // Decision is the deterministic verdict emitted by the gate runner.
 type Decision string
 
 const (
 	// DecisionPass indicates all configured pipeline stages passed.
-	DecisionPass Decision = "PASS"
+	DecisionPass Decision = state.DecisionPass
 	// DecisionStagePassed indicates the current stage passed and the next stage is ready.
-	DecisionStagePassed Decision = "STAGE_PASSED"
+	DecisionStagePassed Decision = state.DecisionStagePassed
 	// DecisionStageRolledBack indicates a non-blocking stage hit a patch-loop, rolled back, and advanced.
-	DecisionStageRolledBack Decision = "STAGE_ROLLED_BACK"
+	DecisionStageRolledBack Decision = state.DecisionStageRolledBack
 	// DecisionRetry indicates the current stage failed and another fix round is allowed.
-	DecisionRetry Decision = "RETRY"
+	DecisionRetry Decision = state.DecisionRetry
 	// DecisionStopCircuitBreaker indicates a patch-loop on a blocking stage halted the pipeline.
-	DecisionStopCircuitBreaker Decision = "STOP_CIRCUIT_BREAKER"
+	DecisionStopCircuitBreaker Decision = state.DecisionStopCircuitBreaker
 	// DecisionStopMaxRounds indicates the stage reached max_rounds and halted the pipeline.
-	DecisionStopMaxRounds Decision = "STOP_MAX_ROUNDS"
+	DecisionStopMaxRounds Decision = state.DecisionStopMaxRounds
 )
 
 type stageRunContext struct {
@@ -73,6 +87,7 @@ type VerifyResult struct {
 	ErrorHash        string             `json:"error_hash"`
 	ErrorTail        string             `json:"error_tail"`
 	ViolatedFiles    []string           `json:"violated_files"`
+	RestoredFiles    []string           `json:"restored_files,omitempty"`
 	RolledBack       bool               `json:"rolled_back"`
 	RollbackReason   string             `json:"rollback_reason,omitempty"`
 	ReportFile       string             `json:"report_file,omitempty"`
@@ -83,17 +98,35 @@ type VerifyResult struct {
 type GateRunner struct {
 	WorkDir string
 	Config  *config.Config
-	Sandbox *sandbox.GitManager
+	Sandbox Sandbox
+	// AllowedWriteSet optionally restricts touched files to declared paths (used by DAG nodes).
+	AllowedWriteSet []string
 	// DeferReport lets the DAG worker publish a single report after saving its final breaker counters.
 	DeferReport bool
 }
 
 // NewGateRunner constructs a GateRunner anchored at workDir.
-func NewGateRunner(workDir string, cfg *config.Config, sb *sandbox.GitManager) *GateRunner {
+func NewGateRunner(workDir string, cfg *config.Config, sb Sandbox) *GateRunner {
+	if isNilSandbox(sb) {
+		sb = nil
+	}
 	return &GateRunner{
 		WorkDir: workDir,
 		Config:  cfg,
 		Sandbox: sb,
+	}
+}
+
+func isNilSandbox(sb Sandbox) bool {
+	if sb == nil {
+		return true
+	}
+	v := reflect.ValueOf(sb)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func:
+		return v.IsNil()
+	default:
+		return false
 	}
 }
 
@@ -120,11 +153,26 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	}
 	st := ev.Stage(stageCfg.Name)
 	// Invalidate a past verdict before running checks that may fail or be interrupted.
-	rechecking := st.Status != state.StagePending || ev.VerifiedCommit != ""
+	// When running or re-checking an earlier stage, also invalidate subsequent passed stages
+	// so they must be re-verified on the new code before the pipeline can PASS.
+	hasLaterPassed := false
+	for i := stageIdx + 1; i < len(stages); i++ {
+		if later := ev.Stages[stages[i].Name]; later != nil && later.Status == state.StagePassed {
+			hasLaterPassed = true
+			break
+		}
+	}
+	rechecking := st.Status != state.StagePending || ev.VerifiedCommit != "" || hasLaterPassed
 	if rechecking {
 		st.Status = state.StagePending
 		st.RollbackReason = ""
 		ev.VerifiedCommit = ""
+		for i := stageIdx + 1; i < len(stages); i++ {
+			if later := ev.Stages[stages[i].Name]; later != nil && later.Status == state.StagePassed {
+				later.Status = state.StagePending
+				later.RollbackReason = ""
+			}
+		}
 		if ev.CurrentStageIndex > stageIdx {
 			ev.CurrentStageIndex = stageIdx
 		}
@@ -145,8 +193,15 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	if err != nil {
 		return nil, err
 	}
+	var restoredFiles []string
+	if r.Sandbox != nil && len(violated) > 0 {
+		restoredFiles = mergeUnique(restoredFiles, violated)
+	}
 	for _, tv := range tamperViolations {
 		violated = mergeUnique(violated, []string{tv.File})
+		if tv.Restored {
+			restoredFiles = mergeUnique(restoredFiles, []string{tv.File})
+		}
 	}
 	if len(violated) == 0 {
 		if err := r.Config.Gates.ValidateRequiredDocs(r.WorkDir); err != nil {
@@ -157,40 +212,21 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	ev.CurrentRound++
 	st.Round++
 
-	var (
-		rawOut      string
-		passed      bool
-		failureKind string
-	)
-	if len(violated) > 0 {
-		failureKind = "tamper"
-		rawOut = formatTamperViolations(tamperViolations)
-		if len(tamperViolations) == 0 {
-			rawOut = "[tamper violation] protected files changed: " + strings.Join(violated, ", ")
-		}
-	} else {
-		astViolations, astErr := r.runASTCheck(taskName, touchedFiles)
-		if astErr != nil {
-			return nil, astErr
-		}
-		if len(astViolations) > 0 {
-			failureKind = "astcheck"
-			first := astViolations[0]
-			_ = level.Warn(logger).Log("msg", "AST check failed", "violations", len(astViolations),
-				"kind", first.Kind, "file", first.File, "line", first.Line)
-			passed = false
-			rawOut = formatASTViolations(astViolations)
-		} else {
-			_ = level.Info(logger).Log("msg", "running gate commands", "timeout", r.Config.Gates.Timeout())
-			rawOut, passed = r.runStageCommands(ctx, stageIdx, stageCfg)
-			if !passed {
-				failureKind = "command"
-				if strings.Contains(rawOut, "[empty test run]") {
-					failureKind = "empty_tests"
-				}
-			}
-		}
+	checkOutcome, err := r.runCheckPipeline(ctx, stageCheckRequest{
+		taskName:         taskName,
+		stageIdx:         stageIdx,
+		stageCfg:         stageCfg,
+		tamperViolations: tamperViolations,
+		violatedFiles:    violated,
+		touchedFiles:     touchedFiles,
+		logger:           logger,
+	})
+	if err != nil {
+		return nil, err
 	}
+	rawOut := checkOutcome.output
+	passed := checkOutcome.passed
+	failureKind := checkOutcome.failureKind
 
 	res := &VerifyResult{
 		Stage:         stageCfg.Name,
@@ -199,6 +235,7 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		Passed:        passed,
 		FailureKind:   failureKind,
 		ViolatedFiles: violated,
+		RestoredFiles: restoredFiles,
 	}
 	if res.ViolatedFiles == nil {
 		res.ViolatedFiles = []string{}
@@ -243,6 +280,7 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 		ErrorHash:     res.ErrorHash,
 		TouchedFiles:  touchedFiles,
 		ViolatedFiles: res.ViolatedFiles,
+		RestoredFiles: res.RestoredFiles,
 		RolledBack:    res.RolledBack,
 	})
 
@@ -308,8 +346,172 @@ func (r *GateRunner) runTamperCheck(ctx context.Context, taskName string) ([]Tam
 	return checkProtected(ctx, r.WorkDir, baseline, r.Sandbox != nil)
 }
 
+type stageCheckRequest struct {
+	taskName         string
+	stageIdx         int
+	stageCfg         config.StageConfig
+	tamperViolations []TamperViolation
+	violatedFiles    []string
+	touchedFiles     []string
+	logger           log.Logger
+}
+
+type stageCheckOutcome struct {
+	handled     bool
+	passed      bool
+	failureKind string
+	output      string
+}
+
+func (r *GateRunner) runCheckPipeline(ctx context.Context, req stageCheckRequest) (stageCheckOutcome, error) {
+	checks := []func(context.Context, stageCheckRequest) (stageCheckOutcome, error){
+		r.checkTamperStage,
+		r.checkWriteSetStage,
+		r.checkASTStage,
+		r.checkCommandStage,
+	}
+	for _, check := range checks {
+		outcome, err := check(ctx, req)
+		if err != nil {
+			return stageCheckOutcome{}, err
+		}
+		if outcome.handled {
+			return outcome, nil
+		}
+	}
+	return stageCheckOutcome{handled: true, passed: true}, nil
+}
+
+func (r *GateRunner) checkTamperStage(_ context.Context, req stageCheckRequest) (stageCheckOutcome, error) {
+	if len(req.violatedFiles) == 0 {
+		return stageCheckOutcome{}, nil
+	}
+	rawOut := formatTamperViolations(req.tamperViolations)
+	if len(req.tamperViolations) == 0 {
+		rawOut = "[tamper violation] protected files changed: " + strings.Join(req.violatedFiles, ", ")
+	}
+	return stageCheckOutcome{
+		handled:     true,
+		passed:      false,
+		failureKind: state.FailureKindTamper,
+		output:      rawOut,
+	}, nil
+}
+
+func (r *GateRunner) checkWriteSetStage(_ context.Context, req stageCheckRequest) (stageCheckOutcome, error) {
+	if len(r.AllowedWriteSet) == 0 || len(req.touchedFiles) == 0 {
+		return stageCheckOutcome{}, nil
+	}
+	outOfScope := findOutOfWriteSetFiles(req.touchedFiles, r.AllowedWriteSet)
+	if len(outOfScope) == 0 {
+		return stageCheckOutcome{}, nil
+	}
+	_ = level.Warn(req.logger).Log("msg", "write_set check failed", "files", strings.Join(outOfScope, ","))
+	return stageCheckOutcome{
+		handled:     true,
+		passed:      false,
+		failureKind: state.FailureKindWriteSet,
+		output: fmt.Sprintf("[write_set violation] modified files outside allowed write_set (%s): %s\n",
+			strings.Join(r.AllowedWriteSet, ", "), strings.Join(outOfScope, ", ")),
+	}, nil
+}
+
+func (r *GateRunner) checkASTStage(_ context.Context, req stageCheckRequest) (stageCheckOutcome, error) {
+	if !r.shouldRunGoASTCheck(req.touchedFiles) {
+		return stageCheckOutcome{}, nil
+	}
+	astViolations, astErr := r.runASTCheck(req.taskName, req.touchedFiles)
+	if astErr != nil {
+		return stageCheckOutcome{}, astErr
+	}
+	if len(astViolations) == 0 {
+		return stageCheckOutcome{}, nil
+	}
+	first := astViolations[0]
+	_ = level.Warn(req.logger).Log("msg", "AST check failed", "violations", len(astViolations),
+		"kind", first.Kind, "file", first.File, "line", first.Line)
+	return stageCheckOutcome{
+		handled:     true,
+		passed:      false,
+		failureKind: state.FailureKindASTCheck,
+		output:      formatASTViolations(astViolations),
+	}, nil
+}
+
+func (r *GateRunner) checkCommandStage(ctx context.Context, req stageCheckRequest) (stageCheckOutcome, error) {
+	_ = level.Info(req.logger).Log("msg", "running gate commands", "timeout", r.Config.Gates.Timeout())
+	rawOut, passed := r.runStageCommands(ctx, req.stageIdx, req.stageCfg)
+	failureKind := ""
+	if !passed {
+		failureKind = state.FailureKindCommand
+		if strings.Contains(rawOut, "[empty test run]") {
+			failureKind = state.FailureKindEmptyTests
+		}
+	}
+	return stageCheckOutcome{
+		handled:     true,
+		passed:      passed,
+		failureKind: failureKind,
+		output:      rawOut,
+	}, nil
+}
+
+func (r *GateRunner) shouldRunGoASTCheck(touchedFiles []string) bool {
+	lang := strings.ToLower(strings.TrimSpace(r.Config.Language))
+	if lang == "" || lang == "go" || lang == "generic" {
+		return true
+	}
+	for _, f := range touchedFiles {
+		if strings.HasSuffix(filepath.ToSlash(f), ".go") {
+			return true
+		}
+	}
+	return false
+}
+
+func findOutOfWriteSetFiles(touchedFiles, allowedWriteSet []string) []string {
+	allowed := make([]string, 0, len(allowedWriteSet))
+	for _, raw := range allowedWriteSet {
+		if norm := normalizeScopePath(raw); norm != "" {
+			allowed = append(allowed, norm)
+		}
+	}
+	var violations []string
+	for _, raw := range touchedFiles {
+		norm := normalizeScopePath(raw)
+		if norm == "" {
+			continue
+		}
+		permitted := false
+		for _, scope := range allowed {
+			if scope == "." || norm == scope || strings.HasPrefix(norm, scope+"/") {
+				permitted = true
+				break
+			}
+		}
+		if !permitted {
+			violations = append(violations, norm)
+		}
+	}
+	return violations
+}
+
+func normalizeScopePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	cleaned := path.Clean(s)
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "" {
+		return "."
+	}
+	return cleaned
+}
+
 func (r *GateRunner) runASTCheck(taskName string, touchedFiles []string) ([]ASTViolation, error) {
-	currentSigs, err := SnapshotExportedSignatures(r.WorkDir)
+	currentSigs, invalidPkgs, err := snapshotExportedSignaturesWithInvalid(r.WorkDir)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +526,7 @@ func (r *GateRunner) runASTCheck(taskName string, touchedFiles []string) ([]ASTV
 			return nil, err
 		}
 	} else {
-		violations = append(violations, CompareSignatureBaseline(baselineSigs, currentSigs)...)
+		violations = append(violations, compareSignatureBaselineFiltered(baselineSigs, currentSigs, invalidPkgs)...)
 	}
 
 	var antiCheat []ASTViolation
@@ -587,11 +789,7 @@ func runShell(ctx context.Context, dir, command string, timeout time.Duration) (
 		cmd = exec.CommandContext(runCtx, "sh", "-c", command)
 	}
 	cmd.Dir = dir
-	cmd.WaitDelay = 500 * time.Millisecond
-	setupProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		return killProcessTree(cmd.Process)
-	}
+	executil.ConfigureTreeKill(cmd)
 
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

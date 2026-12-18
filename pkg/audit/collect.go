@@ -12,9 +12,13 @@ import (
 )
 
 // TrajectoryEntry is retained for callers of the original audit API.
+//
+// Deprecated: Use state.TrajectoryEntry instead.
 type TrajectoryEntry = state.TrajectoryEntry
 
 // Reward labels use the same values as persisted gate evidence.
+//
+// Deprecated: Use state.RewardPass, state.RewardFail, and state.RewardPenalty instead.
 const (
 	RewardPass    = state.RewardPass
 	RewardFail    = state.RewardFail
@@ -22,17 +26,25 @@ const (
 )
 
 // ComputeReward returns the reward for one round.
+//
+// Deprecated: Use state.ComputeReward instead.
 func ComputeReward(passed, penalized bool) float64 { return state.ComputeReward(passed, penalized) }
 
 // TrajectoryPath returns the task's trajectory file.
+//
+// Deprecated: Use state.TrajectoryPath instead.
 func TrajectoryPath(rootDir, taskID string) string { return state.TrajectoryPath(rootDir, taskID) }
 
 // AppendTrajectory persists one round.
+//
+// Deprecated: Use state.AppendTrajectory instead.
 func AppendTrajectory(rootDir string, entry TrajectoryEntry) error {
 	return state.AppendTrajectory(rootDir, entry)
 }
 
 // LoadTrajectory returns the task's recorded rounds.
+//
+// Deprecated: Use state.LoadTrajectory instead.
 func LoadTrajectory(rootDir, taskID string) ([]TrajectoryEntry, error) {
 	return state.LoadTrajectory(rootDir, taskID)
 }
@@ -196,11 +208,11 @@ func resolveRelative(absRoot, p string) string {
 }
 
 func formatSourceLabel(absRoot, homeDir, absPath string) string {
-	if rel, err := filepath.Rel(absRoot, absPath); err == nil && !strings.HasPrefix(rel, "..") {
+	if rel, err := filepath.Rel(absRoot, absPath); err == nil && filepath.IsLocal(rel) {
 		return filepath.ToSlash(rel)
 	}
 	if homeDir != "" {
-		if rel, err := filepath.Rel(homeDir, absPath); err == nil && !strings.HasPrefix(rel, "..") {
+		if rel, err := filepath.Rel(homeDir, absPath); err == nil && filepath.IsLocal(rel) {
 			return "~/" + filepath.ToSlash(rel)
 		}
 	}

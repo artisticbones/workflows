@@ -56,6 +56,9 @@ func AppendTrajectory(rootDir string, entry TrajectoryEntry) error {
 	if strings.TrimSpace(entry.TaskID) == "" {
 		return fmt.Errorf("trajectory task_id is required")
 	}
+	if err := validateTaskPath(entry.TaskID); err != nil {
+		return err
+	}
 	if entry.Reward != RewardPass && entry.Reward != RewardFail && entry.Reward != RewardPenalty {
 		return fmt.Errorf("invalid trajectory reward %.1f: must be 1.0, 0.0, or -1.0", entry.Reward)
 	}
@@ -94,6 +97,9 @@ func AppendTrajectory(rootDir string, entry TrajectoryEntry) error {
 // LoadTrajectory reads all JSONL trajectory records for taskID in chronological order.
 // It returns (nil, nil) when no trajectory file exists yet.
 func LoadTrajectory(rootDir, taskID string) ([]TrajectoryEntry, error) {
+	if err := validateTaskPath(taskID); err != nil {
+		return nil, err
+	}
 	p := TrajectoryPath(rootDir, taskID)
 	f, err := os.Open(p)
 	if os.IsNotExist(err) {

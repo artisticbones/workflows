@@ -232,3 +232,29 @@ func TestRunner_AttachesOutputTailToTimeout(t *testing.T) {
 	require.Contains(t, err.Error(), "timeout-diagnostic-40")
 	require.NotContains(t, err.Error(), "timeout-diagnostic-01")
 }
+
+func TestRunner_NilConfigReturnsError(t *testing.T) {
+	t.Parallel()
+
+	_, err := (&Runner{}).Execute(context.Background(), "claude", t.TempDir(), "prompt.md")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "config is required")
+
+	_, err = (&Runner{}).ExecuteAudit(context.Background(), "claude", t.TempDir(), "prompt.md")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "config is required")
+}
+
+func TestTailLines_PreservesWindowsCRLFLineBudget(t *testing.T) {
+	t.Parallel()
+
+	var sb strings.Builder
+	for i := 1; i <= 30; i++ {
+		_, _ = fmt.Fprintf(&sb, "line-%02d\r\n", i)
+	}
+	got := tailLines(sb.String(), 30)
+	require.NotContains(t, got, "\n\n", "CRLF must not expand into blank lines")
+	require.Contains(t, got, "line-01")
+	require.Contains(t, got, "line-30")
+	require.Len(t, strings.Split(got, "\n"), 30)
+}

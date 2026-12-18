@@ -324,3 +324,49 @@ func TestRun_TripsCircuitBreakerOnThreeIdenticalErrorFingerprints(t *testing.T) 
 	require.Equal(t, 3, ev.BreakerState.ConsecutiveSameError)
 	require.NoError(t, sb.Cleanup(context.Background(), "breaker-trip-task", false, true))
 }
+
+type stubLoopAgent struct {
+	calls int
+}
+
+func (s *stubLoopAgent) Execute(_ context.Context, _, workDir, _ string) (string, error) {
+	s.calls++
+	if err := os.WriteFile(filepath.Join(workDir, "fixed.txt"), []byte("ok\n"), 0o644); err != nil {
+		return "", err
+	}
+	return "fixed", nil
+}
+
+func TestRun_UsesInjectedAgentExecutor(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTestGitRepo(t)
+	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
+	require.NoError(t, err)
+	seedRequiredDocs(t, repo)
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = nil
+	if runtime.GOOS == "windows" {
+		cfg.Gates.TestCmd = "if exist fixed.txt (exit /b 0) else (echo FAILED & exit /b 1)"
+	} else {
+		cfg.Gates.TestCmd = "if [ -f fixed.txt ]; then exit 0; else echo FAILED; exit 1; fi"
+	}
+	raw, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	agent := &stubLoopAgent{}
+	err = Run(context.Background(), Options{
+		RootDir:     repo,
+		TaskName:    "injected-agent",
+		AgentName:   "stub",
+		AgentRunner: agent,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, agent.calls)
+	require.NoError(t, gate.CleanupTask(t.Context(), repo, "injected-agent", false, true))
+}

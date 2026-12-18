@@ -23,6 +23,31 @@ const (
 	StageRolledBack StageStatus = "rolled_back"
 )
 
+// Shared gate decision, failure-kind, execution-status, and circuit-breaker constants persisted in evidence.json.
+const (
+	DecisionPass               = "PASS"
+	DecisionStagePassed        = "STAGE_PASSED"
+	DecisionStageRolledBack    = "STAGE_ROLLED_BACK"
+	DecisionRetry              = "RETRY"
+	DecisionStopCircuitBreaker = "STOP_CIRCUIT_BREAKER"
+	DecisionStopMaxRounds      = "STOP_MAX_ROUNDS"
+
+	BreakerStatusOK      = "OK"
+	BreakerStatusTripped = "CIRCUIT_TRIPPED"
+
+	FailureKindTamper     = "tamper"
+	FailureKindWriteSet   = "write_set"
+	FailureKindASTCheck   = "astcheck"
+	FailureKindCommand    = "command"
+	FailureKindEmptyTests = "empty_tests"
+	FailureKindAgent      = "agent"
+
+	ExecStatusGatePassed = "gate_passed"
+	ExecStatusFailed     = "failed"
+	ExecStatusTimeout    = "timeout"
+	ExecStatusCanceled   = "canceled"
+)
+
 // RoundRecord captures the deterministic evidence of a single verification round.
 type RoundRecord struct {
 	Stage         string        `json:"stage,omitempty"`
@@ -33,6 +58,7 @@ type RoundRecord struct {
 	ErrorHash     string        `json:"error_hash"`
 	TouchedFiles  []string      `json:"touched_files,omitempty"`
 	ViolatedFiles []string      `json:"violated_files,omitempty"`
+	RestoredFiles []string      `json:"restored_files,omitempty"`
 	RolledBack    bool          `json:"rolled_back,omitempty"`
 	FailureKind   string        `json:"failure_kind,omitempty"`
 	BreakerState  *BreakerState `json:"breaker_state,omitempty"`
@@ -140,9 +166,10 @@ func ReportPath(rootDir, taskName string) string {
 	return filepath.Join(rootDir, config.LoopDirName, "state", taskName, "REPORT.md")
 }
 
-// TailLines normalizes CRLF to LF and returns at most the last maxLines lines.
+// TailLines normalizes CRLF and bare CR to LF and returns at most the last maxLines lines.
 func TailLines(s string, maxLines int) string {
 	normalized := strings.ReplaceAll(strings.TrimRight(s, "\r\n"), "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 	if strings.TrimSpace(normalized) == "" {
 		return ""
 	}
@@ -153,8 +180,18 @@ func TailLines(s string, maxLines int) string {
 	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }
 
+func validateTaskPath(taskName string) error {
+	if !filepath.IsLocal(taskName) || taskName == "." || strings.ContainsAny(taskName, ":\n\r\x00") {
+		return fmt.Errorf("invalid task path %q", taskName)
+	}
+	return nil
+}
+
 // Load reads evidence for taskName or returns a fresh Evidence if none exists yet.
 func Load(rootDir, taskName string) (*Evidence, error) {
+	if err := validateTaskPath(taskName); err != nil {
+		return nil, err
+	}
 	p := EvidencePath(rootDir, taskName)
 	raw, err := os.ReadFile(p)
 	if os.IsNotExist(err) {
@@ -179,22 +216,26 @@ func Load(rootDir, taskName string) (*Evidence, error) {
 // Save atomically persists evidence to .loop/state/<task>/evidence.json
 // using a temp file in the target directory followed by os.Rename (Invariant I3).
 func Save(rootDir, taskName string, ev *Evidence) error {
+	if err := validateTaskPath(taskName); err != nil {
+		return err
+	}
 	return SaveJSON(EvidencePath(rootDir, taskName), ev)
 }
 
 // SaveJSON publishes a complete JSON file by renaming a synced temporary file.
 func SaveJSON(p string, dataSource any) error {
 	dir := filepath.Dir(p)
+	base := filepath.Base(p)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir state dir: %w", err)
 	}
 	data, err := json.MarshalIndent(dataSource, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal evidence: %w", err)
+		return fmt.Errorf("marshal %s: %w", base, err)
 	}
-	tmp, err := os.CreateTemp(dir, "evidence-*.tmp")
+	tmp, err := os.CreateTemp(dir, "."+base+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temp evidence file in %s: %w", dir, err)
+		return fmt.Errorf("create temp file for %s in %s: %w", base, dir, err)
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -206,17 +247,17 @@ func SaveJSON(p string, dataSource any) error {
 
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("write temp evidence %s: %w", tmpPath, err)
+		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("sync temp evidence %s: %w", tmpPath, err)
+		return fmt.Errorf("sync temp file %s: %w", tmpPath, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp evidence %s: %w", tmpPath, err)
+		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
 	}
 	if err := os.Rename(tmpPath, p); err != nil {
-		return fmt.Errorf("rename evidence %s -> %s: %w", tmpPath, p, err)
+		return fmt.Errorf("rename %s -> %s: %w", tmpPath, p, err)
 	}
 	cleanup = false
 	return nil

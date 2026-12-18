@@ -3,6 +3,7 @@ package runlog
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/go-kit/log"
@@ -54,13 +55,16 @@ func start(ctx context.Context, operation string, interval time.Duration, fields
 			}
 		}
 	}()
+	var once sync.Once
 	return func(err error) {
-		close(done)
-		<-stopped
-		l, result := level.Info(logger), " completed"
-		if err != nil {
-			l, result = level.Error(logger), " failed"
-		}
-		_ = l.Log("msg", operation+result, "duration", time.Since(began).Round(time.Millisecond))
+		once.Do(func() {
+			close(done)
+			<-stopped
+			l, result := level.Info(logger), " completed"
+			if err != nil {
+				l, result = level.Error(logger), " failed"
+			}
+			_ = l.Log("msg", operation+result, "duration", time.Since(began).Round(time.Millisecond))
+		})
 	}
 }
