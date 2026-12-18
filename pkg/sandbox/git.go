@@ -38,26 +38,38 @@ func (m *GitManager) Create(ctx context.Context, taskName string) (string, error
 		return "", err
 	}
 	wtPath := m.WorktreePath(taskName)
+	if err := m.prepareExistingTask(ctx, taskName, wtPath); err != nil {
+		return "", err
+	}
 	if err := m.preparePath(ctx, wtPath); err != nil {
 		return "", err
 	}
 	branch := BranchName(taskName)
 
-	if _, err := runGit(ctx, m.RootDir, "worktree", "add", "-b", branch, wtPath, "HEAD"); err != nil {
+	if _, err := runGit(ctx, m.RootDir, "worktree", "add", "-B", branch, wtPath, "HEAD"); err != nil {
 		return "", fmt.Errorf("create worktree: %w", err)
+	}
+	cleanupCreated := func() {
+		_, _ = runGit(context.Background(), m.RootDir, "worktree", "remove", "--force", wtPath)
+		_, _ = runGit(context.Background(), m.RootDir, "worktree", "prune")
+		_, _ = runGit(context.Background(), m.RootDir, "branch", "-D", branch)
+		_ = os.RemoveAll(wtPath)
 	}
 
 	srcLoop := filepath.Join(m.RootDir, config.LoopDirName)
 	if info, err := os.Stat(srcLoop); err == nil && info.IsDir() {
 		dstLoop := filepath.Join(wtPath, config.LoopDirName)
 		if err := copyDir(srcLoop, dstLoop); err != nil {
+			cleanupCreated()
 			return "", fmt.Errorf("sync .loop to worktree: %w", err)
 		}
 	} else if err != nil && !os.IsNotExist(err) {
+		cleanupCreated()
 		return "", fmt.Errorf("stat %s: %w", srcLoop, err)
 	}
 
 	if err := m.Checkpoint(ctx, wtPath, "loop: initial snapshot"); err != nil {
+		cleanupCreated()
 		return "", fmt.Errorf("initial checkpoint: %w", err)
 	}
 	return wtPath, nil

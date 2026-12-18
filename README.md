@@ -236,7 +236,7 @@ looper run feat-order --agent codex
 
 Looper 先让 Agent 读取原提示并继续处理现有修改，成功后才进入下一轮验证。**暂停期间请勿用 verify 查看进度**，它会实际执行验证并清除待恢复标记。
 
-旧项目若仍使用 `--full-auto`，可将 `agents.commands.codex` 更新为 `["codex", "exec", "--sandbox", "workspace-write", "-"]`。此命令从标准输入读取提示。
+旧项目若仍使用旧版 Codex 参数，可将 `agents.commands.codex` 更新为 `["codex", "exec", "--approve-for-me", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}"]`。Looper 会把提示作为 Codex 的位置参数传入，并保持标准输入为空。
 
 ### 交付与排错
 

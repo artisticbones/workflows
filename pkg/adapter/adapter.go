@@ -18,6 +18,7 @@ import (
 const (
 	promptPlaceholder     = "{{PROMPT}}"
 	promptFilePlaceholder = "{{PROMPT_FILE}}"
+	workDirPlaceholder    = "{{WORKDIR}}"
 )
 
 // Runner invokes a headless external Agent CLI with a prompt file.
@@ -58,16 +59,26 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 	if err != nil {
 		return "", fmt.Errorf("resolve prompt file %s: %w", promptFile, err)
 	}
+	absWorkDir, err := filepath.Abs(workDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve work directory %s: %w", workDir, err)
+	}
 
 	args := make([]string, 0, len(tpl))
 	hasPlaceholder := false
-	for _, part := range tpl {
-		if strings.Contains(part, promptPlaceholder) || strings.Contains(part, promptFilePlaceholder) {
-			hasPlaceholder = true
+	if isCodexCommand(agentName, tpl) {
+		args = codexCommandArgs(r.Config, configKey, absWorkDir, promptText, tpl)
+		hasPlaceholder = true
+	} else {
+		for _, part := range tpl {
+			if strings.Contains(part, promptPlaceholder) || strings.Contains(part, promptFilePlaceholder) || strings.Contains(part, workDirPlaceholder) {
+				hasPlaceholder = true
+			}
+			replaced := strings.ReplaceAll(part, promptPlaceholder, promptText)
+			replaced = strings.ReplaceAll(replaced, promptFilePlaceholder, absPromptFile)
+			replaced = strings.ReplaceAll(replaced, workDirPlaceholder, absWorkDir)
+			args = append(args, replaced)
 		}
-		replaced := strings.ReplaceAll(part, promptPlaceholder, promptText)
-		replaced = strings.ReplaceAll(replaced, promptFilePlaceholder, absPromptFile)
-		args = append(args, replaced)
 	}
 
 	timeout := r.Config.Agents.Timeout()
@@ -79,17 +90,81 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 	cmd.WaitDelay = 500 * time.Millisecond
 	if !hasPlaceholder {
 		cmd.Stdin = bytes.NewReader(promptBytes)
+	} else {
+		cmd.Stdin = nil
 	}
 
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		output := joinOutput(stdout.String(), stderr.String())
+		tail := tailLines(output, 30)
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return buf.String(), fmt.Errorf("agent %s timed out after %s: %w", agentName, timeout, runCtx.Err())
+			return output, fmt.Errorf("agent %s timed out after %s: %w\noutput tail:\n%s", agentName, timeout, runCtx.Err(), tail)
 		}
-		return buf.String(), fmt.Errorf("agent %s failed: %w (%s)", agentName, err, strings.TrimSpace(buf.String()))
+		if runCtx.Err() != nil {
+			return output, fmt.Errorf("agent %s canceled: %w\noutput tail:\n%s", agentName, runCtx.Err(), tail)
+		}
+		return output, fmt.Errorf("agent %s failed: %w\noutput tail:\n%s", agentName, err, tail)
 	}
-	return buf.String(), nil
+	return joinOutput(stdout.String(), stderr.String()), nil
+}
+
+func isCodexCommand(agentName string, tpl []string) bool {
+	if !strings.EqualFold(strings.TrimSpace(agentName), "codex") || len(tpl) == 0 {
+		return false
+	}
+	name := strings.ToLower(filepath.Base(tpl[0]))
+	return name == "codex" || name == "codex.exe" || name == "codex.cmd" || name == "codex.bat"
+}
+
+func codexCommandArgs(cfg *config.Config, configKey, workDir, prompt string, tpl []string) []string {
+	args := []string{tpl[0], "exec"}
+	if configKey == "agents.audit_commands" {
+		args = append(args, "--sandbox", "read-only")
+	} else if cfg.Agents.CodexDangerouslyBypassSandbox || containsArg(tpl, "--dangerously-bypass-approvals-and-sandbox") {
+		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+	} else {
+		args = append(args, "--approve-for-me")
+	}
+	args = append(args, "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", workDir, prompt)
+	return args
+}
+
+func containsArg(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
+}
+
+func tailLines(raw string, maxLines int) string {
+	if maxLines <= 0 {
+		return ""
+	}
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normalized = strings.TrimRight(normalized, "\n")
+	if normalized == "" {
+		return "<no output>"
+	}
+	lines := strings.Split(normalized, "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func joinOutput(stdout, stderr string) string {
+	if stdout == "" {
+		return stderr
+	}
+	if stderr == "" {
+		return stdout
+	}
+	return stdout + "\n" + stderr
 }

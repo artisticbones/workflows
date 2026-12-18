@@ -2,8 +2,10 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -81,6 +83,87 @@ func (m *GitManager) preparePath(ctx context.Context, path string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// prepareExistingTask removes a prior DAG/task worktree and branch before a new
+// worktree is created. This makes retries safe after an interrupted run left
+// either Git metadata or the task directory behind.
+func (m *GitManager) prepareExistingTask(ctx context.Context, taskName, wtPath string) error {
+	if _, err := runGit(ctx, m.RootDir, "worktree", "prune"); err != nil {
+		return fmt.Errorf("prune stale worktrees: %w", err)
+	}
+
+	branch := BranchName(taskName)
+	registered, err := m.registeredWorktreeForBranch(ctx, branch)
+	if err != nil {
+		return err
+	}
+	if registered != "" {
+		if err := m.checkOwner(ctx, registered); err != nil {
+			if _, statErr := os.Stat(registered); !os.IsNotExist(statErr) {
+				return fmt.Errorf("validate stale worktree %s: %w", registered, err)
+			}
+		} else if _, err := runGit(ctx, m.RootDir, "worktree", "remove", "--force", registered); err != nil {
+			return fmt.Errorf("remove stale worktree %s: %w", registered, err)
+		}
+	}
+
+	root, err := filepath.Abs(m.RootDir)
+	if err != nil {
+		return fmt.Errorf("resolve repository root: %w", err)
+	}
+	if filepath.Clean(wtPath) == filepath.Clean(root) {
+		return fmt.Errorf("refusing to remove repository root as task worktree")
+	}
+	if _, err := os.Lstat(wtPath); err == nil {
+		if err := os.RemoveAll(wtPath); err != nil {
+			return fmt.Errorf("remove stale worktree directory %s: %w", wtPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect stale worktree directory %s: %w", wtPath, err)
+	}
+
+	branchExists, err := m.branchExists(ctx, branch)
+	if err != nil {
+		return err
+	}
+	if branchExists {
+		if _, err := runGit(ctx, m.RootDir, "branch", "-D", branch); err != nil {
+			return fmt.Errorf("remove stale task branch %s: %w", branch, err)
+		}
+	}
+	return nil
+}
+
+func (m *GitManager) registeredWorktreeForBranch(ctx context.Context, branch string) (string, error) {
+	out, err := runGit(ctx, m.RootDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("list worktrees: %w", err)
+	}
+	var currentPath string
+	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "worktree ") {
+			currentPath = filepath.Clean(strings.TrimPrefix(line, "worktree "))
+			continue
+		}
+		if line == "branch refs/heads/"+branch {
+			return currentPath, nil
+		}
+	}
+	return "", nil
+}
+
+func (m *GitManager) branchExists(ctx context.Context, branch string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	cmd.Dir = m.RootDir
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, fmt.Errorf("check task branch %s: %w", branch, err)
+	}
+	return true, nil
 }
 
 // FindWorktree resolves a task from this repository's linked worktrees, even

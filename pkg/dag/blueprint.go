@@ -26,11 +26,13 @@ type Blueprint struct {
 
 // NodeSpec describes one vertex in a Blueprint DAG.
 type NodeSpec struct {
-	ID          string   `yaml:"id"`
-	Description string   `yaml:"description,omitempty"`
-	DependsOn   []string `yaml:"depends_on,omitempty"`
-	WriteSet    []string `yaml:"write_set,omitempty"`
-	GateCmd     string   `yaml:"gate_cmd"`
+	ID              string   `yaml:"id"`
+	Description     string   `yaml:"description,omitempty"`
+	DependsOn       []string `yaml:"depends_on,omitempty"`
+	WriteSet        []string `yaml:"write_set,omitempty"`
+	GateCmd         string   `yaml:"gate_cmd"`
+	AllowEmpty      bool     `yaml:"allow_empty,omitempty"`
+	AllowEmptyTests bool     `yaml:"allow_empty_tests,omitempty"`
 }
 
 // LoadBlueprint reads, parses, and validates a BLUEPRINT.yaml file from disk.

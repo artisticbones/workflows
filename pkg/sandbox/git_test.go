@@ -145,6 +145,30 @@ func TestGitManager_WorktreeLifecycle(t *testing.T) {
 	}
 }
 
+func TestGitManager_CreateReplacesStaleTask(t *testing.T) {
+	t.Parallel()
+
+	repo := initTempGitRepo(t)
+	mgr := NewGitManager(repo)
+	ctx := context.Background()
+
+	first, err := mgr.Create(ctx, "retry-task")
+	require.NoError(t, err)
+	second, err := mgr.Create(ctx, "retry-task")
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	require.DirExists(t, second)
+
+	// A failed process can leave the branch registered while its directory is
+	// gone. The next retry must prune that registration and recreate the task.
+	require.NoError(t, os.RemoveAll(second))
+	third, err := mgr.Create(ctx, "retry-task")
+	require.NoError(t, err)
+	require.Equal(t, second, third)
+	require.DirExists(t, third)
+	require.NoError(t, mgr.Cleanup(ctx, "retry-task", false, true))
+}
+
 func TestWorktreeLocations(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"default", "legacy", "absolute", "nested"} {

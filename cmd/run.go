@@ -9,6 +9,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/spf13/cobra"
 
+	"github.com/artisticbones/workflows/pkg/adapter"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/dag"
 	"github.com/artisticbones/workflows/pkg/loop"
@@ -44,6 +45,10 @@ var runCmd = &cobra.Command{
 			if cfgErr != nil {
 				return cfgErr
 			}
+			if cfg == nil {
+				cfg = config.DefaultConfig()
+			}
+			agentRunner := dag.AgentExecutor(adapter.NewRunner(cfg))
 			var wtDir string
 			if cfg != nil {
 				wtDir = cfg.Sandbox.WorktreeDir
@@ -51,6 +56,9 @@ var runCmd = &cobra.Command{
 			scheduler := dag.NewScheduler(dag.Options{
 				RootDir:     rootDir,
 				WorktreeDir: wtDir,
+				Config:      cfg,
+				AgentName:   runAgent,
+				AgentRunner: agentRunner,
 				Logger:      logger,
 			})
 			res, err := scheduler.Run(cmd.Context(), bp)

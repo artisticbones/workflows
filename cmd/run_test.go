@@ -9,6 +9,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
+
+	"github.com/artisticbones/workflows/pkg/config"
 )
 
 func TestRunCmd_BlueprintFlagRegisteredAndExecutesDAG(t *testing.T) {
@@ -43,6 +46,17 @@ func TestRunCmd_BlueprintFlagRegisteredAndExecutesDAG(t *testing.T) {
 	gitRun("config", "user.email", "test@example.com")
 	gitRun("config", "user.name", "Test User")
 	gitRun("config", "core.autocrlf", "false")
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, ".loop"), 0o755))
+	cfg := config.DefaultConfig()
+	cfg.Agents.Default = "test-agent"
+	if runtime.GOOS == "windows" {
+		cfg.Agents.Commands["test-agent"] = []string{"cmd", "/C", "exit", "/B", "0"}
+	} else {
+		cfg.Agents.Commands["test-agent"] = []string{"sh", "-c", "exit 0"}
+	}
+	rawCfg, err := yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), rawCfg, 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# cmd dag\n"), 0o644))
 	gitRun("add", "-A")
 	gitRun("commit", "-m", "init")
@@ -68,10 +82,10 @@ func TestRunCmd_BlueprintFlagRegisteredAndExecutesDAG(t *testing.T) {
 
 	targetDir = repo
 	runBlueprint = bpFile
-	runAgent = ""
+	runAgent = "test-agent"
 
 	runCmd.SetContext(context.Background())
-	err := runCmd.RunE(runCmd, nil)
+	err = runCmd.RunE(runCmd, nil)
 	require.NoError(t, err)
 	require.FileExists(t, filepath.Join(repo, "pkg", "ok", "done.txt"))
 

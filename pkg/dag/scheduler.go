@@ -1,12 +1,11 @@
 package dag
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
-	"runtime"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,7 +14,11 @@ import (
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 
+	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/gate"
+	"github.com/artisticbones/workflows/pkg/loop"
 	"github.com/artisticbones/workflows/pkg/sandbox"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 // ErrCycleDetected is returned when a Blueprint dependency graph contains a cycle (Invariant I2).
@@ -23,6 +26,11 @@ var ErrCycleDetected = errors.New("dag: cycle detected in blueprint dependencies
 
 // NodeRunner executes a single ready DAG node and returns its output summary or error.
 type NodeRunner func(ctx context.Context, node NodeSpec) (string, error)
+
+// AgentExecutor invokes a coding agent in a DAG node worktree.
+type AgentExecutor interface {
+	Execute(ctx context.Context, agentName, workDir, promptFile string) (string, error)
+}
 
 // NodeResult captures the execution outcome of a single Blueprint node.
 type NodeResult struct {
@@ -45,6 +53,9 @@ type Options struct {
 	WorktreeDir    string
 	MaxConcurrency int
 	Runner         NodeRunner
+	Config         *config.Config
+	AgentName      string
+	AgentRunner    AgentExecutor
 	Logger         log.Logger
 }
 
@@ -315,19 +326,23 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec) (string, e
 		_ = sb.Cleanup(context.Background(), taskName, false, true)
 	}
 
-	var output string
-	if strings.TrimSpace(node.GateCmd) != "" {
-		out, cmdErr := runShellCommand(ctx, wtPath, node.GateCmd)
-		output = out
-		if cmdErr != nil {
-			cleanupOnError()
-			return output, fmt.Errorf("gate_cmd failed: %w (%s)", cmdErr, strings.TrimSpace(out))
-		}
+	gateCfg := s.nodeGateConfig(node)
+	if err := gate.InitTaskBaselines(wtPath, taskName, gateCfg); err != nil {
+		cleanupOnError()
+		return "", fmt.Errorf("initialize gate baselines for %s: %w", node.ID, err)
 	}
 
-	if err := sb.Checkpoint(ctx, wtPath, fmt.Sprintf("dag: complete %s", node.ID)); err != nil {
+	gateRunner := gate.NewGateRunner(wtPath, gateCfg, sb)
+	breaker := loop.NewCircuitBreaker(loop.DefaultSameErrorLimit, loop.DefaultTamperLimit)
+	var output strings.Builder
+	if s.opts.AgentRunner != nil {
+		if err := s.runAgentGateLoop(ctx, node, wtPath, taskName, gateRunner, breaker, &output); err != nil {
+			cleanupOnError()
+			return output.String(), err
+		}
+	} else if err := s.runGateOnce(ctx, node, wtPath, taskName, gateRunner, breaker); err != nil {
 		cleanupOnError()
-		return output, fmt.Errorf("checkpoint %s: %w", node.ID, err)
+		return output.String(), err
 	}
 
 	s.gitMu.Lock()
@@ -335,23 +350,135 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec) (string, e
 	s.gitMu.Unlock()
 	if mergeErr != nil {
 		cleanupOnError()
-		return output, fmt.Errorf("merge and cleanup %s: %w", node.ID, mergeErr)
+		return output.String(), fmt.Errorf("merge and cleanup %s: %w", node.ID, mergeErr)
 	}
 
-	return output, nil
+	return output.String(), nil
 }
 
-func runShellCommand(ctx context.Context, dir, cmdStr string) (string, error) {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
-	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", cmdStr)
+func (s *Scheduler) nodeGateConfig(node NodeSpec) *config.Config {
+	cfg := config.DefaultConfig()
+	if s.opts.Config != nil {
+		copyCfg := *s.opts.Config
+		copyCfg.Gates = s.opts.Config.Gates
+		copyCfg.CircuitBreaker = s.opts.Config.CircuitBreaker
+		cfg = &copyCfg
 	}
-	cmd.Dir = dir
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	return buf.String(), err
+	// A DAG node has one explicit gate command. Required project documents are
+	// handled by the normal loop entrypoint and must not block a standalone DAG.
+	cfg.Gates.RequiredDocs = nil
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.TestCmd = ""
+	cfg.Gates.Stages = []config.StageConfig{{
+		Name:       "dag",
+		Cmd:        node.GateCmd,
+		AllowEmpty: node.AllowEmpty || node.AllowEmptyTests,
+	}}
+	// The DAG-level breaker owns repeated gate failures. Keep GateRunner's
+	// patch-loop detectors from stopping before the three-fingerprint threshold.
+	cfg.CircuitBreaker.StopOnSameError = false
+	cfg.CircuitBreaker.RollbackOnRegression = false
+	if cfg.CircuitBreaker.MaxRounds <= 0 {
+		cfg.CircuitBreaker.MaxRounds = 5
+	}
+	return cfg
+}
+
+func (s *Scheduler) runAgentGateLoop(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, breaker *loop.CircuitBreaker, output *strings.Builder) error {
+	var failure string
+	for attempt := 1; ; attempt++ {
+		promptPath := state.PromptPath(workDir, taskName, attempt)
+		if err := os.MkdirAll(filepath.Dir(promptPath), 0o755); err != nil {
+			return fmt.Errorf("create agent prompt directory for %s: %w", node.ID, err)
+		}
+		prompt := buildNodePrompt(node, failure, attempt)
+		if err := os.WriteFile(promptPath, []byte(prompt), 0o644); err != nil {
+			return fmt.Errorf("write agent prompt for %s: %w", node.ID, err)
+		}
+		agentOut, err := s.opts.AgentRunner.Execute(ctx, s.opts.AgentName, workDir, promptPath)
+		if strings.TrimSpace(agentOut) != "" {
+			fmt.Fprintf(output, "[agent %s attempt %d]\n%s\n", node.ID, attempt, strings.TrimSpace(agentOut))
+		}
+		if err != nil {
+			return fmt.Errorf("agent failed for %s: %w", node.ID, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		res, err := gateRunner.Verify(ctx, taskName)
+		if err != nil {
+			return fmt.Errorf("gate verification for %s: %w", node.ID, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.recordNodeBreaker(workDir, taskName, breaker.Record(res.ErrorTail, len(res.ViolatedFiles) > 0, res.Passed)); err != nil {
+			return err
+		}
+		if res.Passed {
+			return nil
+		}
+		if breaker.Tripped() {
+			return fmt.Errorf("node %s circuit breaker tripped: %s", node.ID, breaker.State().Reason)
+		}
+		if res.Decision == gate.DecisionStopMaxRounds || res.Decision == gate.DecisionStopCircuitBreaker {
+			return fmt.Errorf("node %s gate stopped with %s: %s", node.ID, res.Decision, strings.TrimSpace(res.ErrorTail))
+		}
+
+		failure = state.TailLines(res.ErrorTail, 24)
+	}
+}
+
+func (s *Scheduler) runGateOnce(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, breaker *loop.CircuitBreaker) error {
+	res, err := gateRunner.Verify(ctx, taskName)
+	if err != nil {
+		return fmt.Errorf("gate verification for %s: %w", node.ID, err)
+	}
+	if err := s.recordNodeBreaker(workDir, taskName, breaker.Record(res.ErrorTail, len(res.ViolatedFiles) > 0, res.Passed)); err != nil {
+		return err
+	}
+	if res.Passed {
+		return nil
+	}
+	if breaker.Tripped() {
+		return fmt.Errorf("node %s circuit breaker tripped: %s", node.ID, breaker.State().Reason)
+	}
+	return fmt.Errorf("node %s gate failed: %s", node.ID, strings.TrimSpace(res.ErrorTail))
+}
+
+func (s *Scheduler) recordNodeBreaker(workDir, taskName string, breakerState state.BreakerState) error {
+	ev, err := state.Load(workDir, taskName)
+	if err != nil {
+		return fmt.Errorf("load DAG state for %s: %w", taskName, err)
+	}
+	ev.BreakerState = &breakerState
+	ev.CurrentPhase = "dag"
+	if err := state.Save(workDir, taskName, ev); err != nil {
+		return fmt.Errorf("save DAG breaker state for %s: %w", taskName, err)
+	}
+	return nil
+}
+
+func buildNodePrompt(node NodeSpec, failure string, attempt int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# DAG node %s\n\n", node.ID)
+	fmt.Fprintf(&b, "Implement the assigned node in this worktree. This is repair attempt %d.\n\n", attempt)
+	if strings.TrimSpace(node.Description) != "" {
+		fmt.Fprintf(&b, "## Description\n%s\n\n", strings.TrimSpace(node.Description))
+	}
+	b.WriteString("## Allowed write set\n")
+	if len(node.WriteSet) == 0 {
+		b.WriteString("- No files are declared writable.\n")
+	} else {
+		for _, path := range node.WriteSet {
+			fmt.Fprintf(&b, "- %s\n", path)
+		}
+	}
+	fmt.Fprintf(&b, "\n## Gate command\n`%s`\n", strings.TrimSpace(node.GateCmd))
+	b.WriteString("Only modify files in the declared write set. Run the gate command locally when useful. Do not modify tests, specifications, or gate configuration to hide failures.\n")
+	if strings.TrimSpace(failure) != "" {
+		fmt.Fprintf(&b, "\n## Previous gate failure\n```text\n%s\n```\nFix the failure and leave the worktree ready for another gate run.\n", failure)
+	}
+	return b.String()
 }

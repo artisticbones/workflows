@@ -163,10 +163,11 @@ type CircuitBreakerConfig struct {
 
 // AgentsConfig configures headless CLI adapters for outer-loop execution and read-only audits.
 type AgentsConfig struct {
-	Default       string              `yaml:"default"`
-	TimeoutSec    int                 `yaml:"timeout_sec,omitempty"`
-	Commands      map[string][]string `yaml:"commands"`
-	AuditCommands map[string][]string `yaml:"audit_commands,omitempty"`
+	Default                       string              `yaml:"default"`
+	TimeoutSec                    int                 `yaml:"timeout_sec,omitempty"`
+	Commands                      map[string][]string `yaml:"commands"`
+	AuditCommands                 map[string][]string `yaml:"audit_commands,omitempty"`
+	CodexDangerouslyBypassSandbox bool                `yaml:"codex_dangerously_bypass_sandbox,omitempty"`
 }
 
 // Timeout returns the configured agent execution timeout duration, defaulting to 600s (10 minutes).
@@ -507,12 +508,12 @@ func defaultAgentsConfig() AgentsConfig {
 		Commands: map[string][]string{
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "acceptEdits"},
 			"gemini": {"gemini", "-p", stdinInstruction, "-y"},
-			"codex":  {"codex", "exec", "--sandbox", "workspace-write", "-"},
+			"codex":  {"codex", "exec", "--approve-for-me", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}"},
 		},
 		AuditCommands: map[string][]string{
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "plan", "--tools", ""},
 			"gemini": {"gemini", "-p", stdinInstruction, "--approval-mode", "plan"},
-			"codex":  {"codex", "exec", "-", "--sandbox", "read-only", "--skip-git-repo-check"},
+			"codex":  {"codex", "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}"},
 		},
 	}
 }
