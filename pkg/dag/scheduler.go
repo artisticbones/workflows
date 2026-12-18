@@ -314,7 +314,7 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec) (string, e
 
 	taskName := "dag-" + node.ID
 	s.gitMu.Lock()
-	wtPath, err := sb.Create(ctx, taskName)
+	wtPath, err := sb.CreateDAG(ctx, taskName)
 	s.gitMu.Unlock()
 	if err != nil {
 		return "", fmt.Errorf("create worktree for %s: %w", node.ID, err)

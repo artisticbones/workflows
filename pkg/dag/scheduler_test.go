@@ -368,6 +368,8 @@ func TestScheduler_AgentLoopUsesUnifiedGate(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# agent dag\n"), 0o644))
 	gitRun("add", "-A")
 	gitRun("commit", "-m", "initial commit")
+	// Simulate an interrupted run leaving only the node branch behind.
+	gitRun("branch", "loop/dag-N1_AGENT", "HEAD")
 
 	gateCmd := "if exist fixed.txt (exit /b 0) else (exit /b 1)"
 	if runtime.GOOS != "windows" {

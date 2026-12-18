@@ -105,6 +105,7 @@ looper run --blueprint examples/BLUEPRINT.yaml
 - **Kahn 拓扑排序与环检测**：执行前验证完整依赖图，若存在循环依赖显式返回 `ErrCycleDetected`。
 - **不变量 I2（零并发写冲突）**：调度器在任意时刻并发派发的节点集合均严格满足两两写集合不相交 $W(u) \cap W(v) = \emptyset$（包含目录前缀包含检测，例如 `pkg/rule/` 与 `pkg/rule/validator.go` 会自动串行化，而 `pkg/rule/` 与 `pkg/rules/` 不会误判冲突）。
 - **多 Worktree 并发与自动合入**：每个就绪节点在独立 Git Worktree 中运行 `gate_cmd`，通过后提交检查点并串行安全合入主分支与清理工作区。
+- **节点重跑**时，Looper 可以复用空目录、清理失效登记，或重建位于预期路径的干净工作树。只有分支已合入当前 `HEAD` 或仅多出一次 Looper 空初始快照时，才会重置分支。若有未提交的修改、未跟踪或被忽略的文件、未合入的代码，Looper 会保留现场并报错。普通任务遇到重名仍会停止。
 
 ---
 
