@@ -44,7 +44,7 @@ func TestConfig_InitDefaultAndLoad(t *testing.T) {
 				require.Contains(t, cfg.Agents.Commands, name)
 				require.Contains(t, cfg.Agents.AuditCommands, name)
 			}
-			require.Equal(t, []string{"agy", "-p", "{{PROMPT}}", "--mode", "accept-edits"}, cfg.Agents.Commands["agy"])
+			require.Equal(t, []string{"agy", "-p", "{{PROMPT}}", "--dangerously-skip-permissions"}, cfg.Agents.Commands["agy"])
 			require.Equal(t, []string{"agy", "-p", "{{PROMPT}}", "--mode", "plan"}, cfg.Agents.AuditCommands["agy"])
 			require.Contains(t, cfg.Agents.Commands["codex"], "--approve-for-me")
 			require.Contains(t, cfg.Agents.Commands["codex"], "--ephemeral")

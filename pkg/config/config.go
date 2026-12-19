@@ -500,11 +500,12 @@ func CodexCommand(audit, bypass bool, extra ...string) []string {
 
 // AgyCommand builds the Antigravity CLI (agy) command template for headless execution or read-only audit.
 func AgyCommand(audit bool, extra ...string) []string {
-	mode := "accept-edits"
+	var args []string
 	if audit {
-		mode = "plan"
+		args = []string{"agy", "-p", "{{PROMPT}}", "--mode", "plan"}
+	} else {
+		args = []string{"agy", "-p", "{{PROMPT}}", "--dangerously-skip-permissions"}
 	}
-	args := []string{"agy", "-p", "{{PROMPT}}", "--mode", mode}
 	return append(args, extra...)
 }
 
