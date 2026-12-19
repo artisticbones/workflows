@@ -61,7 +61,7 @@ var auditCmd = &cobra.Command{
 }
 
 func init() {
-	auditCmd.Flags().StringVar(&auditAgent, "agent", "", "Agent CLI to run read-only semantic audit (defaults to config agents.default)")
+	auditCmd.Flags().StringVar(&auditAgent, "agent", "", "Agent CLI to run read-only semantic audit (claude, gemini, codex, agy / antigravity; defaults to config agents.default)")
 	auditCmd.Flags().StringSliceVar(&auditSkills, "skills", nil, "Additional SKILL.md files or directories to include")
 	auditCmd.Flags().StringSliceVar(&auditAgentFiles, "agents", nil, "Additional AGENTS.md / agent.md files to include")
 	auditCmd.Flags().BoolVar(&auditIncludeGlobalSkills, "include-global-skills", false, "Also scan global user skills (~/.agents/skills, ~/.claude/skills, etc.)")

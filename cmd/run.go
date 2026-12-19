@@ -95,7 +95,7 @@ var runCmd = &cobra.Command{
 }
 
 func init() {
-	runCmd.Flags().StringVar(&runAgent, "agent", "", "Agent CLI to invoke (claude, gemini, codex)")
+	runCmd.Flags().StringVar(&runAgent, "agent", "", "Agent CLI to invoke (claude, gemini, codex, agy / antigravity)")
 	runCmd.Flags().StringVar(&runBlueprint, "blueprint", "", "Path to BLUEPRINT.yaml for DAG concurrent scheduling")
 	rootCmd.AddCommand(runCmd)
 }

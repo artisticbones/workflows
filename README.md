@@ -8,7 +8,7 @@
 
 [![Go](https://img.shields.io/badge/Go-1.25.5%2B-00ADD8?style=flat-square&logo=go)](https://go.dev/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20Server-6E56CF?style=flat-square)](https://modelcontextprotocol.io/)
-[![Agents](https://img.shields.io/badge/BYOA-Claude%20%7C%20Codex%20%7C%20Gemini%20%7C%20Cursor-10B981?style=flat-square)](#supported-agents)
+[![Agents](https://img.shields.io/badge/BYOA-Claude%20%7C%20Codex%20%7C%20Gemini%20%7C%20Antigravity%20%7C%20Cursor-10B981?style=flat-square)](#supported-agents)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
 **一个零重型外部依赖的跨平台 Go 单二进制工具（CLI + stdio MCP 双模式）。**  
@@ -124,8 +124,8 @@ looper run --blueprint examples/BLUEPRINT.yaml
 
 | 运行模式 | 适用工具 | 接入方式 | 典型场景 |
 | :--- | :--- | :--- | :--- |
-| **内循环模式（MCP Server）** | Cursor、Claude Code、Gemini CLI、Windsurf | `looper mcp --dir <目标仓库>` | 日常对话式开发，通过 `loop_workflow` 注入会话指令，改完后调 `loop_verify` |
-| **外循环模式（Headless CLI）** | `claude`、`codex`、`gemini` | `looper run <task> --dir <目标仓库>` | 复杂功能 / 重构无人值守挂机，每轮清空上下文防污染 |
+| **内循环模式（MCP Server）** | Antigravity、Cursor、Claude Code、Gemini CLI、Windsurf | `looper mcp --dir <目标仓库>` | 日常对话式开发，通过 `loop_workflow` 注入会话指令，改完后调 `loop_verify` |
+| **外循环模式（Headless CLI）** | `claude`、`codex`、`gemini`、`agy`（别名 `antigravity`） | `looper run <task> --dir <目标仓库>` | 复杂功能 / 重构无人值守挂机，每轮清空上下文防污染 |
 
 ---
 

@@ -498,6 +498,16 @@ func CodexCommand(audit, bypass bool, extra ...string) []string {
 	return append(args, "--ephemeral", "--skip-git-repo-check", "--color", "never", "-C", "{{WORKDIR}}", "{{PROMPT}}")
 }
 
+// AgyCommand builds the Antigravity CLI (agy) command template for headless execution or read-only audit.
+func AgyCommand(audit bool, extra ...string) []string {
+	mode := "accept-edits"
+	if audit {
+		mode = "plan"
+	}
+	args := []string{"agy", "-p", "{{PROMPT}}", "--mode", mode}
+	return append(args, extra...)
+}
+
 func defaultAgentsConfig() AgentsConfig {
 	const stdinInstruction = "Follow the instructions provided on stdin."
 	return AgentsConfig{
@@ -507,11 +517,13 @@ func defaultAgentsConfig() AgentsConfig {
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "acceptEdits"},
 			"gemini": {"gemini", "-p", stdinInstruction, "-y"},
 			"codex":  CodexCommand(false, false),
+			"agy":    AgyCommand(false),
 		},
 		AuditCommands: map[string][]string{
 			"claude": {"claude", "-p", stdinInstruction, "--permission-mode", "plan", "--tools", ""},
 			"gemini": {"gemini", "-p", stdinInstruction, "--approval-mode", "plan"},
 			"codex":  CodexCommand(true, false),
+			"agy":    AgyCommand(true),
 		},
 	}
 }

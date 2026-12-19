@@ -52,11 +52,24 @@ func (r *Runner) ExecuteAudit(ctx context.Context, agentName, workDir, promptFil
 	return r.executeWithCommands(ctx, r.Config.Agents.AuditCommands, "agents.audit_commands", agentName, workDir, promptFile)
 }
 
+var agentAliases = map[string]string{
+	"antigravity": "agy",
+}
+
 func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]string, configKey, agentName, workDir, promptFile string) (string, error) {
 	if agentName == "" {
 		agentName = r.Config.Agents.Default
 	}
 	tpl, ok := commands[agentName]
+	if (!ok || len(tpl) == 0) && agentName != "" {
+		if canonical, hasAlias := agentAliases[strings.ToLower(strings.TrimSpace(agentName))]; hasAlias {
+			if aliasTpl, aliasOK := commands[canonical]; aliasOK && len(aliasTpl) > 0 {
+				agentName = canonical
+				tpl = aliasTpl
+				ok = true
+			}
+		}
+	}
 	if !ok || len(tpl) == 0 {
 		return "", fmt.Errorf("unsupported agent %q: not configured in %s", agentName, configKey)
 	}
