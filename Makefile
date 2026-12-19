@@ -1,6 +1,10 @@
 BINARY_NAME := looper
 CMD_PKG     := ./cmd/looper
 
+ifeq ($(OS),Windows_NT)
+RACE_FLAGS := -ldflags="-extldflags=-Wl,--disable-high-entropy-va,--disable-dynamicbase"
+endif
+
 .PHONY: build test test-race fuzz vet cross-build verify-all clean
 
 build:
@@ -11,7 +15,7 @@ test:
 
 # 竞态检测全量单测
 test-race:
-	go test -race -count=1 -v ./...
+	go test -race $(RACE_FLAGS) -count=1 -v ./...
 
 # 核心离散数学不变量与解析器 Fuzz 冒烟（按包存在情况自动触发）
 fuzz:

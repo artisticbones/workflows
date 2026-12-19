@@ -12,10 +12,23 @@ import (
 	"github.com/artisticbones/workflows/pkg/config"
 )
 
-// ValidateTaskName keeps task and evidence paths relative to their parent.
+// ValidateTaskName keeps task, worktree, branch, and evidence paths valid and local.
 func ValidateTaskName(task string) error {
-	if !filepath.IsLocal(task) || task == "." || filepath.ToSlash(filepath.Clean(task)) != task || strings.ContainsAny(task, "\\:\n\r\x00") {
+	if !filepath.IsLocal(task) || task == "." || filepath.ToSlash(filepath.Clean(task)) != task || strings.ContainsAny(task, "\\:\n\r\t \x00~^?*[]@{}") {
 		return fmt.Errorf("invalid task name %q", task)
+	}
+	if strings.Contains(task, "..") {
+		return fmt.Errorf("invalid task name %q", task)
+	}
+	for _, seg := range strings.Split(task, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return fmt.Errorf("invalid task name %q", task)
+		}
+	}
+	for _, r := range task {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid task name %q", task)
+		}
 	}
 	return nil
 }

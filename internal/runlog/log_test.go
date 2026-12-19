@@ -21,6 +21,7 @@ func TestProgressStopsAfterFinish(t *testing.T) {
 		require.Contains(t, out.String(), "agent running")
 		require.Contains(t, out.String(), "attempt=2")
 		done(nil)
+		done(nil)
 		require.Contains(t, out.String(), "agent completed")
 		size := out.Len()
 		time.Sleep(time.Minute)

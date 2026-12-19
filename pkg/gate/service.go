@@ -2,6 +2,7 @@ package gate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -30,17 +31,20 @@ func StartTask(ctx context.Context, rootDir, taskName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	cleanupOnErr := func(cause error) (string, error) {
+		return "", errors.Join(cause, sb.Cleanup(context.WithoutCancel(ctx), taskName, false, true))
+	}
 	synced, err := syncCustomRequiredDocs(rootDir, wtPath, cfg.Gates.RequiredDocs)
 	if err != nil {
-		return "", err
+		return cleanupOnErr(err)
 	}
 	if synced {
 		if err := sb.Checkpoint(ctx, wtPath, "loop: sync required docs"); err != nil {
-			return "", fmt.Errorf("checkpoint synced required docs: %w", err)
+			return cleanupOnErr(fmt.Errorf("checkpoint synced required docs: %w", err))
 		}
 	}
 	if _, err := NewGateRunner(wtPath, cfg, sb).InitWorktree(ctx, taskName); err != nil {
-		return "", err
+		return cleanupOnErr(err)
 	}
 	return wtPath, nil
 }
@@ -86,7 +90,7 @@ func InitTaskBaselines(workDir, taskName string, cfg *config.Config) error {
 // CleanupTask enforces the final merge gate when merge is true, then cleans up the task worktree.
 func CleanupTask(ctx context.Context, rootDir, taskName string, merge, force bool) error {
 	if merge {
-		if err := CheckMergeReady(rootDir, taskName); err != nil {
+		if err := CheckMergeReadyContext(ctx, rootDir, taskName); err != nil {
 			return err
 		}
 	}
@@ -127,6 +131,14 @@ func syncCustomRequiredDocs(rootDir, wtPath string, docs []string) (bool, error)
 
 // CheckMergeReady verifies that all configured pipeline stages completed and REPORT.md exists before merging.
 func CheckMergeReady(rootDir, taskName string) error {
+	return CheckMergeReadyContext(context.Background(), rootDir, taskName)
+}
+
+// CheckMergeReadyContext verifies that all configured pipeline stages completed and REPORT.md exists before merging.
+func CheckMergeReadyContext(ctx context.Context, rootDir, taskName string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cfg, err := config.Load(rootDir)
 	if err != nil {
 		return err
@@ -136,7 +148,7 @@ func CheckMergeReady(rootDir, taskName string) error {
 		return fmt.Errorf("merge blocked: %w", err)
 	}
 
-	workDir, sb, err := resolveTaskWorkspace(context.Background(), rootDir, taskName)
+	workDir, sb, err := resolveTaskWorkspace(ctx, rootDir, taskName)
 	if err != nil {
 		return err
 	}
@@ -163,7 +175,7 @@ func CheckMergeReady(rootDir, taskName string) error {
 	}
 
 	if sb != nil {
-		if err := sb.CheckVerifiedHead(context.Background(), workDir, ev.VerifiedCommit); err != nil {
+		if err := sb.CheckVerifiedHead(ctx, workDir, ev.VerifiedCommit); err != nil {
 			return err
 		}
 	}
@@ -198,8 +210,9 @@ func GenerateTaskReport(ctx context.Context, rootDir, taskName string) (*report.
 	if err != nil {
 		return nil, err
 	}
-	if workDir == rootDir {
-		if _, statErr := os.Stat(state.EvidencePath(rootDir, taskName)); os.IsNotExist(statErr) {
+	evidencePath := state.EvidencePath(workDir, taskName)
+	if _, statErr := os.Stat(evidencePath); os.IsNotExist(statErr) {
+		if workDir == rootDir {
 			dir, err := state.LatestArchive(rootDir, taskName)
 			if err != nil {
 				return nil, err
@@ -207,9 +220,10 @@ func GenerateTaskReport(ctx context.Context, rootDir, taskName string) (*report.
 			if dir != "" {
 				return report.LoadArchive(dir)
 			}
-		} else if statErr != nil {
-			return nil, statErr
 		}
+		return nil, fmt.Errorf("no execution evidence or archived run found for task %q; run `looper run %s` first", taskName, taskName)
+	} else if statErr != nil {
+		return nil, fmt.Errorf("stat evidence for report: %w", statErr)
 	}
 	cfg, err := config.Load(rootDir)
 	if err != nil {

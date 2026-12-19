@@ -9,17 +9,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
-	"time"
 
+	"github.com/artisticbones/workflows/internal/executil"
 	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 const (
 	promptPlaceholder     = "{{PROMPT}}"
 	promptFilePlaceholder = "{{PROMPT_FILE}}"
 	workDirPlaceholder    = "{{WORKDIR}}"
+	// windowsInlinePromptLimit keeps Codex argv safely below Windows' 32KB CreateProcess limit.
+	windowsInlinePromptLimit = 24 * 1024
 )
 
 // Runner invokes a headless external Agent CLI with a prompt file.
@@ -34,12 +38,22 @@ func NewRunner(cfg *config.Config) *Runner {
 
 // Execute runs the configured agent CLI inside workDir with the given promptFile.
 func (r *Runner) Execute(ctx context.Context, agentName, workDir, promptFile string) (string, error) {
+	if r == nil || r.Config == nil {
+		return "", fmt.Errorf("adapter runner config is required")
+	}
 	return r.executeWithCommands(ctx, r.Config.Agents.Commands, "agents.commands", agentName, workDir, promptFile)
 }
 
 // ExecuteAudit runs the configured read-only audit agent CLI inside workDir with the given promptFile.
 func (r *Runner) ExecuteAudit(ctx context.Context, agentName, workDir, promptFile string) (string, error) {
+	if r == nil || r.Config == nil {
+		return "", fmt.Errorf("adapter runner config is required")
+	}
 	return r.executeWithCommands(ctx, r.Config.Agents.AuditCommands, "agents.audit_commands", agentName, workDir, promptFile)
+}
+
+var agentAliases = map[string]string{
+	"antigravity": "agy",
 }
 
 func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]string, configKey, agentName, workDir, promptFile string) (string, error) {
@@ -47,6 +61,15 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 		agentName = r.Config.Agents.Default
 	}
 	tpl, ok := commands[agentName]
+	if (!ok || len(tpl) == 0) && agentName != "" {
+		if canonical, hasAlias := agentAliases[strings.ToLower(strings.TrimSpace(agentName))]; hasAlias {
+			if aliasTpl, aliasOK := commands[canonical]; aliasOK && len(aliasTpl) > 0 {
+				agentName = canonical
+				tpl = aliasTpl
+				ok = true
+			}
+		}
+	}
 	if !ok || len(tpl) == 0 {
 		return "", fmt.Errorf("unsupported agent %q: not configured in %s", agentName, configKey)
 	}
@@ -65,13 +88,19 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 		return "", fmt.Errorf("resolve work directory %s: %w", workDir, err)
 	}
 
-	if isCodexCommand(agentName, tpl) {
+	isCodex := isCodexCommand(agentName, tpl)
+	if isCodex {
 		tpl = codexTemplate(r.Config, configKey == "agents.audit_commands", tpl)
 	}
+	useCodexStdin := isCodex && runtime.GOOS == "windows" && len(promptText) > windowsInlinePromptLimit
 	args := make([]string, len(tpl))
 	hasPrompt := false
 	expand := strings.NewReplacer(promptPlaceholder, promptText, promptFilePlaceholder, absPromptFile, workDirPlaceholder, absWorkDir)
 	for i, part := range tpl {
+		if useCodexStdin && part == promptPlaceholder {
+			args[i] = "-"
+			continue
+		}
 		if strings.Contains(part, promptPlaceholder) || strings.Contains(part, promptFilePlaceholder) {
 			hasPrompt = true
 		}
@@ -84,8 +113,8 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 
 	cmd := exec.CommandContext(runCtx, args[0], args[1:]...)
 	cmd.Dir = workDir
-	cmd.WaitDelay = 500 * time.Millisecond
-	if !hasPrompt {
+	executil.ConfigureTreeKill(cmd)
+	if !hasPrompt || useCodexStdin {
 		cmd.Stdin = bytes.NewReader(promptBytes)
 	} else {
 		cmd.Stdin = nil
@@ -156,17 +185,11 @@ func tailLines(raw string, maxLines int) string {
 	if maxLines <= 0 {
 		return ""
 	}
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	normalized = strings.TrimRight(normalized, "\n")
-	if normalized == "" {
+	tail := strings.TrimSpace(state.TailLines(raw, maxLines))
+	if tail == "" {
 		return "<no output>"
 	}
-	lines := strings.Split(normalized, "\n")
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
+	return tail
 }
 
 func joinOutput(stdout, stderr string) string {

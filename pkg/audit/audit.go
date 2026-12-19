@@ -42,6 +42,11 @@ type Report struct {
 	Prompt       string    `json:"prompt,omitempty"`
 }
 
+// AuditExecutor runs a read-only audit agent CLI with an isolated working directory and prompt file.
+type AuditExecutor interface {
+	ExecuteAudit(ctx context.Context, agentName, workDir, promptFile string) (string, error)
+}
+
 // Options configures how audit collects files and invokes the read-only Agent CLI.
 type Options struct {
 	AgentName           string
@@ -49,6 +54,8 @@ type Options struct {
 	ExtraAgents         []string
 	IncludeGlobalSkills bool
 	PromptOnly          bool
+	// AuditRunner optionally overrides the default adapter.Runner for read-only audit execution.
+	AuditRunner AuditExecutor
 }
 
 // Run collects all relevant prompt/config assets under rootDir, builds the audit prompt,
@@ -100,8 +107,12 @@ func Run(ctx context.Context, rootDir string, opts Options) (*Report, error) {
 	if opts.AgentName == "" {
 		opts.AgentName = cfg.Agents.Default
 	}
+	runner := opts.AuditRunner
+	if runner == nil {
+		runner = adapter.NewRunner(cfg)
+	}
 	finish := runlog.Start(ctx, "audit agent", "agent", opts.AgentName, "assets", len(scanned))
-	out, err := adapter.NewRunner(cfg).ExecuteAudit(ctx, opts.AgentName, tmpDir, promptFile)
+	out, err := runner.ExecuteAudit(ctx, opts.AgentName, tmpDir, promptFile)
 	finish(err)
 	if err != nil {
 		return nil, fmt.Errorf("execute audit agent: %w", err)
@@ -139,9 +150,31 @@ func BuildPrompt(rootDir string, opts Options) (string, []string, error) {
 	sb.WriteString("\n\n## Collected Assets\n")
 	for _, d := range docs {
 		scanned = append(scanned, d.label)
-		fmt.Fprintf(&sb, "\n### Source: `%s`\n```text\n%s\n```\n", d.label, strings.TrimSpace(d.content))
+		body := strings.TrimSpace(d.content)
+		fence := markdownFence(body)
+		fmt.Fprintf(&sb, "\n### Source: `%s`\n%stext\n%s\n%s\n", d.label, fence, body, fence)
 	}
 	return sb.String(), scanned, nil
+}
+
+// markdownFence returns a backtick fence strictly longer than any backtick run in content.
+func markdownFence(content string) string {
+	maxRun := 0
+	run := 0
+	for i := 0; i < len(content); i++ {
+		if content[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	if maxRun < 3 {
+		return "```"
+	}
+	return strings.Repeat("`", maxRun+1)
 }
 
 const auditSystemPrompt = `# Read-Only Prompt & Command Conflict Audit

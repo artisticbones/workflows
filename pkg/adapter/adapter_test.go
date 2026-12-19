@@ -232,3 +232,59 @@ func TestRunner_AttachesOutputTailToTimeout(t *testing.T) {
 	require.Contains(t, err.Error(), "timeout-diagnostic-40")
 	require.NotContains(t, err.Error(), "timeout-diagnostic-01")
 }
+
+func TestRunner_NilConfigReturnsError(t *testing.T) {
+	t.Parallel()
+
+	_, err := (&Runner{}).Execute(context.Background(), "claude", t.TempDir(), "prompt.md")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "config is required")
+
+	_, err = (&Runner{}).ExecuteAudit(context.Background(), "claude", t.TempDir(), "prompt.md")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "config is required")
+}
+
+func TestTailLines_PreservesWindowsCRLFLineBudget(t *testing.T) {
+	t.Parallel()
+
+	var sb strings.Builder
+	for i := 1; i <= 30; i++ {
+		_, _ = fmt.Fprintf(&sb, "line-%02d\r\n", i)
+	}
+	got := tailLines(sb.String(), 30)
+	require.NotContains(t, got, "\n\n", "CRLF must not expand into blank lines")
+	require.Contains(t, got, "line-01")
+	require.Contains(t, got, "line-30")
+	require.Len(t, strings.Split(got, "\n"), 30)
+}
+
+func TestRunner_AntigravityAliasResolvesToAgy(t *testing.T) {
+	t.Parallel()
+
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	promptFile := filepath.Join(dir, "prompt.md")
+	require.NoError(t, os.WriteFile(promptFile, []byte("hello-agy"), 0o644))
+
+	cfg := config.DefaultConfig()
+	cfg.Agents.Commands["agy"] = []string{exe, "-test.run=^TestHelperProcess$", "--", "looper-echo-arg", "{{PROMPT}}"}
+	cfg.Agents.AuditCommands["agy"] = []string{exe, "-test.run=^TestHelperProcess$", "--", "looper-audit"}
+
+	runner := NewRunner(cfg)
+
+	out, err := runner.Execute(context.Background(), "antigravity", dir, promptFile)
+	require.NoError(t, err)
+	require.Equal(t, "hello-agy", out)
+
+	auditOut, err := runner.ExecuteAudit(context.Background(), "Antigravity", dir, promptFile)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"has_high_risk":true,"findings":[]}`, auditOut)
+
+	// Explicit "antigravity" entry takes precedence over the default alias.
+	cfg.Agents.Commands["antigravity"] = []string{exe, "-test.run=^TestHelperProcess$", "--", "looper-echo-arg", "custom-override"}
+	outOverride, err := runner.Execute(context.Background(), "antigravity", dir, promptFile)
+	require.NoError(t, err)
+	require.Equal(t, "custom-override", outOverride)
+}

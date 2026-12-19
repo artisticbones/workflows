@@ -347,3 +347,140 @@ func TestRunDoctor_MissingConfigDoesNotPanic(t *testing.T) {
 	require.NotEmpty(t, rep.ConfigError)
 	require.False(t, rep.RequiredDocsOK)
 }
+
+func TestGateRunner_RecheckingEarlierStageInvalidatesSubsequentStages(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	seedRequiredDocs(t, dir)
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = []config.StageConfig{
+		{Name: "unit", Cmd: okCmd()},
+		{Name: "e2e", Cmd: okCmd()},
+	}
+
+	runner := NewGateRunner(dir, cfg, nil)
+
+	// Pass unit, then e2e -> pipeline PASS.
+	r1, err := runner.Verify(context.Background(), "recheck-multi")
+	require.NoError(t, err)
+	require.Equal(t, DecisionStagePassed, r1.Decision)
+	require.Equal(t, "e2e", r1.NextStage)
+
+	r2, err := runner.Verify(context.Background(), "recheck-multi")
+	require.NoError(t, err)
+	require.Equal(t, DecisionPass, r2.Decision)
+
+	// Re-verify unit explicitly: e2e must be invalidated so unit returns STAGE_PASSED, not PASS.
+	r3, err := runner.VerifyStage(context.Background(), "recheck-multi", "unit")
+	require.NoError(t, err)
+	require.Equal(t, DecisionStagePassed, r3.Decision)
+	require.Equal(t, "e2e", r3.NextStage)
+
+	ev, err := state.Load(dir, "recheck-multi")
+	require.NoError(t, err)
+	require.Equal(t, state.StagePassed, ev.Stages["unit"].Status)
+	require.Equal(t, state.StagePending, ev.Stages["e2e"].Status)
+
+	// Running e2e now completes the pipeline.
+	r4, err := runner.Verify(context.Background(), "recheck-multi")
+	require.NoError(t, err)
+	require.Equal(t, "e2e", r4.Stage)
+	require.Equal(t, DecisionPass, r4.Decision)
+}
+
+func TestGateRunner_PendingEarlierStageStillInvalidatesLaterPassedStage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	seedRequiredDocs(t, dir)
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = []config.StageConfig{
+		{Name: "unit", Cmd: okCmd()},
+		{Name: "e2e", Cmd: okCmd()},
+	}
+
+	runner := NewGateRunner(dir, cfg, nil)
+
+	// Explicitly pass e2e while unit is still pending and VerifiedCommit is empty.
+	r1, err := runner.VerifyStage(context.Background(), "out-of-order", "e2e")
+	require.NoError(t, err)
+	require.Equal(t, DecisionStagePassed, r1.Decision)
+	require.Equal(t, "unit", r1.NextStage)
+
+	// Running unit must invalidate e2e so unit returns STAGE_PASSED instead of PASS.
+	r2, err := runner.Verify(context.Background(), "out-of-order")
+	require.NoError(t, err)
+	require.Equal(t, "unit", r2.Stage)
+	require.Equal(t, DecisionStagePassed, r2.Decision)
+	require.Equal(t, "e2e", r2.NextStage)
+
+	ev, err := state.Load(dir, "out-of-order")
+	require.NoError(t, err)
+	require.Equal(t, state.StagePending, ev.Stages["e2e"].Status)
+}
+
+type fakeSandbox struct {
+	head         string
+	changedFiles []string
+	checkpoints  int
+}
+
+func (f *fakeSandbox) HeadCommit(_ context.Context, _ string) (string, error) {
+	return f.head, nil
+}
+
+func (f *fakeSandbox) GuardProtected(_ context.Context, _ string, _ []string) ([]string, error) {
+	return nil, nil
+}
+
+func (f *fakeSandbox) ChangedFiles(_ context.Context, _, _ string) ([]string, error) {
+	return f.changedFiles, nil
+}
+
+func (f *fakeSandbox) Checkpoint(_ context.Context, _, _ string) error {
+	f.checkpoints++
+	return nil
+}
+
+func (f *fakeSandbox) RollbackToCommit(_ context.Context, _, _ string) error {
+	return nil
+}
+
+func (f *fakeSandbox) FileHistory(_ context.Context, _, _, _ string) (bool, string) {
+	return false, ""
+}
+
+func TestGateRunner_EnforcesAllowedWriteSetWithFakeSandbox(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	seedRequiredDocs(t, dir)
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = []config.StageConfig{{Name: "dag", Cmd: okCmd()}}
+
+	sb := &fakeSandbox{
+		head:         "deadbeef",
+		changedFiles: []string{"pkg/other/leak.go"},
+	}
+	runner := NewGateRunner(dir, cfg, sb)
+	runner.AllowedWriteSet = []string{"pkg/allowed/"}
+
+	res, err := runner.Verify(context.Background(), "ws-task")
+	require.NoError(t, err)
+	require.False(t, res.Passed)
+	require.Equal(t, "write_set", res.FailureKind)
+	require.Contains(t, res.ErrorTail, "pkg/other/leak.go")
+	require.Equal(t, 0, sb.checkpoints)
+
+	// Moving edits inside AllowedWriteSet lets the gate pass.
+	sb.changedFiles = []string{"pkg/allowed/ok.go"}
+	res2, err := runner.Verify(context.Background(), "ws-task")
+	require.NoError(t, err)
+	require.True(t, res2.Passed)
+	require.Equal(t, DecisionPass, res2.Decision)
+	require.Equal(t, 1, sb.checkpoints)
+}

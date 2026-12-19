@@ -40,10 +40,12 @@ func TestConfig_InitDefaultAndLoad(t *testing.T) {
 			require.Equal(t, 120, cfg.Gates.TimeoutSec)
 			require.Equal(t, 600, cfg.Agents.TimeoutSec)
 			require.NotEmpty(t, cfg.Gates.ProtectedRegex)
-			for _, name := range []string{"claude", "gemini", "codex"} {
+			for _, name := range []string{"claude", "gemini", "codex", "agy"} {
 				require.Contains(t, cfg.Agents.Commands, name)
 				require.Contains(t, cfg.Agents.AuditCommands, name)
 			}
+			require.Equal(t, []string{"agy", "-p", "{{PROMPT}}", "--dangerously-skip-permissions"}, cfg.Agents.Commands["agy"])
+			require.Equal(t, []string{"agy", "-p", "{{PROMPT}}", "--mode", "plan"}, cfg.Agents.AuditCommands["agy"])
 			require.Contains(t, cfg.Agents.Commands["codex"], "--approve-for-me")
 			require.Contains(t, cfg.Agents.Commands["codex"], "--ephemeral")
 			require.Contains(t, cfg.Agents.Commands["codex"], "--color")

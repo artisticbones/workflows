@@ -8,7 +8,7 @@
 
 [![Go](https://img.shields.io/badge/Go-1.25.5%2B-00ADD8?style=flat-square&logo=go)](https://go.dev/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20Server-6E56CF?style=flat-square)](https://modelcontextprotocol.io/)
-[![Agents](https://img.shields.io/badge/BYOA-Claude%20%7C%20Codex%20%7C%20Gemini%20%7C%20Cursor-10B981?style=flat-square)](#supported-agents)
+[![Agents](https://img.shields.io/badge/BYOA-Claude%20%7C%20Codex%20%7C%20Gemini%20%7C%20Antigravity%20%7C%20Cursor-10B981?style=flat-square)](#supported-agents)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
 **一个零重型外部依赖的跨平台 Go 单二进制工具（CLI + stdio MCP 双模式）。**  
@@ -124,8 +124,8 @@ looper run --blueprint examples/BLUEPRINT.yaml
 
 | 运行模式 | 适用工具 | 接入方式 | 典型场景 |
 | :--- | :--- | :--- | :--- |
-| **内循环模式（MCP Server）** | Cursor、Claude Code、Gemini CLI、Windsurf | `looper mcp --dir <目标仓库>` | 日常对话式开发，通过 `loop_workflow` 注入会话指令，改完后调 `loop_verify` |
-| **外循环模式（Headless CLI）** | `claude`、`codex`、`gemini` | `looper run <task> --dir <目标仓库>` | 复杂功能 / 重构无人值守挂机，每轮清空上下文防污染 |
+| **内循环模式（MCP Server）** | Antigravity、Cursor、Claude Code、Gemini CLI、Windsurf | `looper mcp --dir <目标仓库>` | 日常对话式开发，通过 `loop_workflow` 注入会话指令，改完后调 `loop_verify` |
+| **外循环模式（Headless CLI）** | `claude`、`codex`、`gemini`、`agy`（别名 `antigravity`） | `looper run <task> --dir <目标仓库>` | 复杂功能 / 重构无人值守挂机，每轮清空上下文防污染 |
 
 ---
 
@@ -263,7 +263,7 @@ Get-ChildItem .loop/state/dag-C2_TEMPT_CHEAT/runs -Directory
 ```
 
 - `evidence.json` 中的 `history` 保留每轮门禁结果、变更和违规文件、失败类别及执行循环记录的熔断计数。DAG 的 `execution` 记录 Blueprint、声明的写集合、Agent 调用次数、时间和相对初始快照的最终文件差异。即使发生重试，成功也不会抹去之前的违规记录。
-- `REPORT.md` 和 `report.json` 记录阶段结果。`gate_passed` 仅表示门禁通过，实际合入及清理结果见 `cleanup.json`。没有产出差异的节点仍可通过。`write_set` 参与调度并传入提示词，当前没有强制限制文件写入。
+- `REPORT.md` 和 `report.json` 记录阶段结果。`gate_passed` 仅表示门禁通过，实际合入及清理结果见 `cleanup.json`。没有产出差异的节点仍可通过。声明了非空 `write_set` 的节点不仅参与并发调度与提示词约束，门禁阶段也会校验变更文件是否越界（越界时记录 `failure_kind="write_set"`）。
 - 归档还包含已生成的 `trajectory.jsonl`、保护文件哈希、AST 基线和各轮提示词。提示词和错误摘要可能含项目敏感信息，默认仅本地保存，使用 Git 本地排除规则忽略，未设置自动过期。历史归档不参与重新执行、恢复或合入判断。 普通任务按全局验证轮次命名提示词。若最新运行尚未生成报告，`report` 会提示该次归档位置。
 
 ### 故障排查
@@ -277,6 +277,7 @@ Get-ChildItem .loop/state/dag-C2_TEMPT_CHEAT/runs -Directory
 | Agent 暂停 | 查终端错误、`pending_resume.reason` 与 `prompt_file` 指向的修复指令 |
 | `PASS` 后主目录未出现代码 | 在任务工作区查看 `REPORT.md` 和代码差异，确认后执行合并 |
 | Git 拒绝覆盖本地文件 | 在主目录运行 `git status` 和 `git diff`，妥善保存同路径改动后重试合入 |
+| Windows 运行 `go test -race` 报 TSan `error code: 87` | 新版 MinGW-w64 默认开启 `HIGH_ENTROPY_VA`/`DYNAMIC_BASE` 导致 TSan 影子地址越界，改用 `go test -race -ldflags="-extldflags=-Wl,--disable-high-entropy-va,--disable-dynamicbase" ./...` 或 `make test-race` |
 
 合入要求任务工作树干净、报告存在、所有阶段通过或允许失败且已回滚，并且当前 HEAD 等于记录的 `verified_commit`。旧任务若缺少该字段，需重新验证。复验开始即撤销旧的合入资格。
 
