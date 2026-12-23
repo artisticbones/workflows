@@ -299,13 +299,16 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	penalized := len(res.ViolatedFiles) > 0 || res.RolledBack ||
 		res.Decision == DecisionStopCircuitBreaker || res.Decision == DecisionStopMaxRounds
 	if err := state.AppendTrajectory(r.WorkDir, state.TrajectoryEntry{
-		TaskID:    taskName,
-		Phase:     stageCfg.Name,
-		Round:     st.Round,
-		ErrorSig:  res.ErrorHash,
-		ErrorTail: state.TailLines(res.ErrorTail, 8),
-		Reward:    state.ComputeReward(res.Passed, penalized),
-		DiffStat:  formatDiffStat(touchedFiles),
+		TaskID:        taskName,
+		Phase:         stageCfg.Name,
+		Round:         st.Round,
+		ErrorSig:      res.ErrorHash,
+		ErrorTail:     state.TailLines(res.ErrorTail, 8),
+		Reward:        state.ComputeReward(res.Passed, penalized),
+		DiffStat:      formatTrajectoryDiffStat(touchedFiles, res.ViolatedFiles),
+		FailureKind:   res.FailureKind,
+		ViolatedFiles: slices.Clone(res.ViolatedFiles),
+		RestoredFiles: slices.Clone(res.RestoredFiles),
 	}); err != nil {
 		return nil, fmt.Errorf("append trajectory: %w", err)
 	}
@@ -704,7 +707,15 @@ func (r *GateRunner) handleStageFail(ctx context.Context, sc *stageRunContext) (
 	case res.BreakerState.Tripped:
 		// A hard stop takes precedence over optional stage advancement.
 		res.Decision = DecisionStopCircuitBreaker
-		res.ActionableAdvice = res.BreakerState.Reason
+		if res.FailureKind == state.FailureKindTamper {
+			detail, err := r.tamperSummary(stage.Name, res)
+			if err != nil {
+				return false, err
+			}
+			res.ActionableAdvice = res.BreakerState.Reason + ". " + detail + ". Do not modify, delete, or create files matching protected_regex/required_docs."
+		} else {
+			res.ActionableAdvice = res.BreakerState.Reason
+		}
 	case cb.StopOnSameError && slices.Contains(st.ErrorHashes, res.ErrorHash):
 		reason = "PATCH_LOOP_OSCILLATION (repeated error hash in stage history)"
 	case cb.RollbackOnRegression && st.BestFailureCount >= 0 && res.FailureCount > st.BestFailureCount:
@@ -714,7 +725,11 @@ func (r *GateRunner) handleStageFail(ctx context.Context, sc *stageRunContext) (
 		res.Decision = DecisionStopMaxRounds
 	default:
 		res.Decision = DecisionRetry
-		res.ActionableAdvice = fmt.Sprintf("Fix errors in stage %q shown in error_tail, then call verify again.", stage.Name)
+		advice, err := r.retryAdvice(stage.Name, res)
+		if err != nil {
+			return false, err
+		}
+		res.ActionableAdvice = advice
 	}
 
 	if st.BestFailureCount < 0 || res.FailureCount < st.BestFailureCount {
@@ -733,11 +748,19 @@ func (r *GateRunner) handleStageFail(ctx context.Context, sc *stageRunContext) (
 	st.RollbackReason = reason
 	res.RolledBack = true
 	res.RollbackReason = reason
+	tamperNote := ""
+	if res.FailureKind == state.FailureKindTamper {
+		detail, err := r.tamperSummary(stage.Name, res)
+		if err != nil {
+			return false, err
+		}
+		tamperNote = " " + detail + ". Do not modify, delete, or create files matching protected_regex/required_docs."
+	}
 	if stage.ContinueOnFail && sc.stageIdx+1 < len(sc.stages) && sc.explicitStage == "" {
 		sc.ev.CurrentStageIndex = sc.stageIdx + 1
 		res.Decision = DecisionStageRolledBack
 		res.NextStage = sc.stages[sc.stageIdx+1].Name
-		res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s). Continue to stage %q.", stage.Name, reason, res.NextStage)
+		res.ActionableAdvice = fmt.Sprintf("Stage %q rolled back (%s).%s Continue to stage %q.", stage.Name, reason, tamperNote, res.NextStage)
 		return false, nil
 	}
 	if res.Decision != DecisionStopMaxRounds {
@@ -746,7 +769,7 @@ func (r *GateRunner) handleStageFail(ctx context.Context, sc *stageRunContext) (
 		res.BreakerState.Status = BreakerStatusTripped
 		res.BreakerState.Reason = reason
 	}
-	res.ActionableAdvice = fmt.Sprintf("Stage %q stopped (%s). Review the report.", stage.Name, reason)
+	res.ActionableAdvice = fmt.Sprintf("Stage %q stopped (%s).%s Review the report.", stage.Name, reason, tamperNote)
 	return true, nil
 }
 
@@ -828,9 +851,93 @@ func countFailures(s string) int {
 	return total
 }
 
-func formatDiffStat(touchedFiles []string) string {
-	if len(touchedFiles) == 0 {
-		return "0 files changed"
+func (r *GateRunner) retryAdvice(stageName string, res *VerifyResult) (string, error) {
+	if res.FailureKind != state.FailureKindTamper {
+		return fmt.Sprintf("Fix errors in stage %q shown in error_tail, then call verify again.", stageName), nil
 	}
-	return fmt.Sprintf("%d files changed: %s", len(touchedFiles), strings.Join(touchedFiles, ", "))
+	detail, err := r.tamperSummary(stageName, res)
+	if err != nil {
+		return "", err
+	}
+	return detail + ". Do not modify, delete, or create files matching protected_regex/required_docs; keep changes outside protected paths and call verify again.", nil
+}
+
+func (r *GateRunner) tamperSummary(stageName string, res *VerifyResult) (string, error) {
+	files := strings.Join(res.ViolatedFiles, ", ")
+	matchedRegex, err := matchProtectedPatterns(res.ViolatedFiles, r.Config.Gates.ProtectedRegex)
+	if err != nil {
+		return "", err
+	}
+	matchedDocs := matchRequiredDocs(res.ViolatedFiles, r.Config.Gates.RequiredDocs)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Stage %q commands were not executed because protected file check triggered", stageName)
+	if files != "" {
+		fmt.Fprintf(&sb, " for [%s]", files)
+	}
+	var rules []string
+	if len(matchedRegex) > 0 {
+		rules = append(rules, "matched protected_regex: "+strings.Join(matchedRegex, ", "))
+	}
+	if len(matchedDocs) > 0 {
+		rules = append(rules, "matched required_docs: "+strings.Join(matchedDocs, ", "))
+	}
+	if len(rules) > 0 {
+		fmt.Fprintf(&sb, " (%s)", strings.Join(rules, "; "))
+	}
+	if len(res.RestoredFiles) > 0 {
+		fmt.Fprintf(&sb, "; affected files were restored or removed (%s)", strings.Join(res.RestoredFiles, ", "))
+	}
+	return sb.String(), nil
+}
+
+func matchProtectedPatterns(files, patterns []string) ([]string, error) {
+	active := make([]string, 0, len(patterns))
+	for _, p := range patterns {
+		if strings.TrimSpace(p) != "" && !slices.Contains(active, p) {
+			active = append(active, p)
+		}
+	}
+	compiled, err := compileProtectedPatterns(active)
+	if err != nil {
+		return nil, err
+	}
+	var matched []string
+	for i, re := range compiled {
+		for _, f := range files {
+			if re.MatchString(filepath.ToSlash(f)) {
+				matched = append(matched, active[i])
+				break
+			}
+		}
+	}
+	return matched, nil
+}
+
+func matchRequiredDocs(files, docs []string) []string {
+	var matched []string
+	for _, raw := range docs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || filepath.IsAbs(trimmed) {
+			continue
+		}
+		norm := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(trimmed)), "./")
+		for _, f := range files {
+			if filepath.ToSlash(f) == norm && !slices.Contains(matched, norm) {
+				matched = append(matched, norm)
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func formatTrajectoryDiffStat(touchedFiles, violatedFiles []string) string {
+	base := "0 files changed"
+	if len(touchedFiles) > 0 {
+		base = fmt.Sprintf("%d files changed: %s", len(touchedFiles), strings.Join(touchedFiles, ", "))
+	}
+	if len(violatedFiles) == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s; violated: %s", base, strings.Join(violatedFiles, ", "))
 }

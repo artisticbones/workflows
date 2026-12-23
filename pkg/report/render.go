@@ -129,6 +129,12 @@ func RenderPitfallsMarkdown(rules []PitfallRule) string {
 		if r.ErrorExcerpt != "" {
 			fmt.Fprintf(&sb, "   - 失败特征：`%s`\n", r.ErrorExcerpt)
 		}
+		if len(r.ViolatedFiles) > 0 {
+			fmt.Fprintf(&sb, "   - 违规文件：`%s`\n", strings.Join(r.ViolatedFiles, "`, `"))
+		}
+		if len(r.RestoredFiles) > 0 {
+			fmt.Fprintf(&sb, "   - 已还原/清理文件：`%s`\n", strings.Join(r.RestoredFiles, "`, `"))
+		}
 		if r.FailDiffStat != "" || r.FixDiffStat != "" {
 			fmt.Fprintf(&sb, "   - 改动对比：`%s` → `%s`\n", r.FailDiffStat, r.FixDiffStat)
 		}

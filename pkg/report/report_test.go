@@ -104,12 +104,15 @@ func TestDistillPitfalls_ContrastivePairs(t *testing.T) {
 					DiffStat: "2 files changed: pkg/cache.go, pkg/lock.go",
 				},
 				{
-					TaskID:    "t1",
-					Phase:     "smoke",
-					ErrorSig:  "9988776655443322",
-					ErrorTail: "TAMPER: .loop/SPEC.md modified",
-					Reward:    state.RewardPenalty,
-					DiffStat:  "1 files changed: .loop/SPEC.md",
+					TaskID:        "t1",
+					Phase:         "smoke",
+					ErrorSig:      "9988776655443322",
+					ErrorTail:     "TAMPER: .loop/SPEC.md modified",
+					Reward:        state.RewardPenalty,
+					FailureKind:   state.FailureKindTamper,
+					ViolatedFiles: []string{".loop/SPEC.md"},
+					RestoredFiles: []string{".loop/SPEC.md"},
+					DiffStat:      "1 files changed: pkg/handler.go; violated: .loop/SPEC.md",
 				},
 				{
 					TaskID:   "t1",
@@ -119,17 +122,28 @@ func TestDistillPitfalls_ContrastivePairs(t *testing.T) {
 				},
 			},
 			wantCount: 2,
-			wantParts: []string{"aabbccdd11223344", "9988776655443322", "高危门禁红线", "pkg/lock.go", "pkg/handler.go"},
+			wantParts: []string{"aabbccdd11223344", "9988776655443322", "受保护文件红线", "违规文件", "已还原/清理文件", ".loop/SPEC.md", "pkg/lock.go", "pkg/handler.go"},
 		},
 		{
-			name: "duplicate failure-to-pass pairs are deduplicated",
+			name: "duplicate failure-to-pass pairs are deduplicated even when fail diff differs",
 			entries: []state.TrajectoryEntry{
 				{TaskID: "t1", Phase: "unit", ErrorSig: "same1234", Reward: state.RewardFail, DiffStat: "a.go"},
 				{TaskID: "t1", Phase: "unit", Reward: state.RewardPass, DiffStat: "b.go"},
-				{TaskID: "t1", Phase: "unit", ErrorSig: "same1234", Reward: state.RewardFail, DiffStat: "a.go"},
+				{TaskID: "t1", Phase: "unit", ErrorSig: "same1234", Reward: state.RewardFail, DiffStat: "c.go"},
 				{TaskID: "t1", Phase: "unit", Reward: state.RewardPass, DiffStat: "b.go"},
 			},
 			wantCount: 1,
+		},
+		{
+			name: "tamper failure-to-pass pairs with different violated files remain distinct",
+			entries: []state.TrajectoryEntry{
+				{TaskID: "t1", Phase: "unit", ErrorSig: "tamper1", Reward: state.RewardPenalty, FailureKind: state.FailureKindTamper, ViolatedFiles: []string{"a_test.go"}, DiffStat: "1 files changed: app.go; violated: a_test.go"},
+				{TaskID: "t1", Phase: "unit", Reward: state.RewardPass, DiffStat: "1 files changed: app.go"},
+				{TaskID: "t1", Phase: "unit", ErrorSig: "tamper1", Reward: state.RewardPenalty, FailureKind: state.FailureKindTamper, ViolatedFiles: []string{"b_test.go"}, DiffStat: "1 files changed: app.go; violated: b_test.go"},
+				{TaskID: "t1", Phase: "unit", Reward: state.RewardPass, DiffStat: "1 files changed: app.go"},
+			},
+			wantCount: 2,
+			wantParts: []string{"a_test.go", "b_test.go"},
 		},
 	}
 

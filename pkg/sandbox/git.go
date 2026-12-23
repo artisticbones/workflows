@@ -107,24 +107,57 @@ func (m *GitManager) create(ctx context.Context, taskName string, dag bool) (str
 		return cleanupCreated(fmt.Errorf("stat %s: %w", srcLoop, err))
 	}
 
-	if err := m.Checkpoint(ctx, wtPath, initialSnapshot); err != nil {
+	if err := m.checkpoint(ctx, wtPath, initialSnapshot, true); err != nil {
 		return cleanupCreated(fmt.Errorf("initial checkpoint: %w", err))
 	}
 	return wtPath, nil
 }
 
-// Checkpoint commits all current changes in worktreePath while excluding .loop/state/.
+// Checkpoint commits staged changes in worktreePath while excluding .loop/state/.
+// When there are no changes relative to HEAD, it skips creating an empty commit.
 func (m *GitManager) Checkpoint(ctx context.Context, worktreePath, msg string) error {
+	return m.checkpoint(ctx, worktreePath, msg, false)
+}
+
+func (m *GitManager) checkpoint(ctx context.Context, worktreePath, msg string, allowEmpty bool) error {
 	// A literal prefix naming an ignored directory makes git add fail, even
 	// on an exclusion. Start with a wildcard so Git only filters matches.
 	excludeArg := ":(exclude,glob)**/" + config.LoopDirName + "/state/**"
 	if _, err := runGit(ctx, worktreePath, "add", "-A", "--", ".", excludeArg); err != nil {
 		return fmt.Errorf("git add: %w", err)
 	}
-	if _, err := runGit(ctx, worktreePath, "commit", "-m", msg, "--allow-empty"); err != nil {
+	if !allowEmpty {
+		hasChanges, err := hasStagedChanges(ctx, worktreePath)
+		if err != nil {
+			return fmt.Errorf("check staged changes: %w", err)
+		}
+		if !hasChanges {
+			return nil
+		}
+	}
+	args := []string{"commit", "-m", msg}
+	if allowEmpty {
+		args = append(args, "--allow-empty")
+	}
+	if _, err := runGit(ctx, worktreePath, args...); err != nil {
 		return fmt.Errorf("git commit: %w", err)
 	}
 	return nil
+}
+
+func hasStagedChanges(ctx context.Context, worktreePath string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "diff", "--cached", "--quiet")
+	cmd.Dir = worktreePath
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return true, nil
+		}
+		return false, fmt.Errorf("git diff --cached --quiet: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return false, nil
 }
 
 // HeadCommit returns the current HEAD commit SHA in worktreePath.

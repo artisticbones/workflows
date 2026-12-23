@@ -274,6 +274,7 @@ Get-ChildItem .loop/state/dag-C2_TEMPT_CHEAT/runs -Directory
 | `required_docs` 缺失 | 核对相对路径、文件名和内容，空白文件也无法通过 |
 | `No rule to make target 'test'` | 检查 Makefile 的 `test` 目标或调整实际运行的阶段命令 |
 | `RETRY` 或熔断 | 查 `evidence.json` 的 `history`、`breaker_state`、阶段 `last_error_tail` / `rollback_reason` 及 `trajectory.jsonl` |
+| 需要调整既有测试契约（如接口演进导致旧断言变更） | 受不变量 I1 保护，任务工作树内不允许改写基线测试。请先在基线分支人工更新并提交 `SPEC.md` 与对应测试，再执行 `loop_start` / `looper run` |
 | Agent 暂停 | 查终端错误、`pending_resume.reason` 与 `prompt_file` 指向的修复指令 |
 | `PASS` 后主目录未出现代码 | 在任务工作区查看 `REPORT.md` 和代码差异，确认后执行合并 |
 | Git 拒绝覆盖本地文件 | 在主目录运行 `git status` 和 `git diff`，妥善保存同路径改动后重试合入 |

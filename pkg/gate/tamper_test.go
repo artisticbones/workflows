@@ -10,7 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/artisticbones/workflows/pkg/config"
+	"github.com/artisticbones/workflows/pkg/report"
 	"github.com/artisticbones/workflows/pkg/sandbox"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 func initTempGitRepoForGate(t *testing.T) (string, func(args ...string)) {
@@ -163,8 +165,103 @@ func TestGateRunner_FailsAndRestoresOnTamperedProtectedFile(t *testing.T) {
 	require.Equal(t, DecisionRetry, res.Decision)
 	require.Contains(t, res.ViolatedFiles, "app_test.go")
 	require.Contains(t, res.ErrorTail, "[tamper violation]")
+	require.Contains(t, res.ActionableAdvice, "not executed")
+	require.Contains(t, res.ActionableAdvice, "app_test.go")
+	require.Contains(t, res.ActionableAdvice, `_test\.go$`)
+	require.NotContains(t, res.ActionableAdvice, "Fix errors in stage")
 
 	restored, err := os.ReadFile(filepath.Join(repo, "app_test.go"))
 	require.NoError(t, err)
 	require.Equal(t, origTest, string(restored))
+}
+
+func TestGateRunner_TamperTrajectoryAndPitfallsKeepViolatedFiles(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTempGitRepoForGate(t)
+	seedRequiredDocs(t, repo)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "app_test.go"), []byte("package app\n// original\n"), 0o644))
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.Stages = []config.StageConfig{{Name: "unit", Cmd: okCmd()}}
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	sb := sandbox.NewGitManager(repo)
+	runner := NewGateRunner(repo, cfg, sb)
+	require.NoError(t, InitTaskBaselines(repo, "tamper-pitfall", cfg))
+
+	// Modify a production file and add an untracked protected test file.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// changed\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "new_test.go"), []byte("package app\n// new test\n"), 0o644))
+
+	r1, err := runner.Verify(context.Background(), "tamper-pitfall")
+	require.NoError(t, err)
+	require.Equal(t, DecisionRetry, r1.Decision)
+	require.Equal(t, state.FailureKindTamper, r1.FailureKind)
+	require.Equal(t, []string{"new_test.go"}, r1.ViolatedFiles)
+	require.Equal(t, []string{"new_test.go"}, r1.RestoredFiles)
+	require.Contains(t, r1.ActionableAdvice, "not executed")
+	require.Contains(t, r1.ActionableAdvice, "new_test.go")
+	require.Contains(t, r1.ActionableAdvice, `_test\.go$`)
+
+	// Next round passes with the same production file change.
+	r2, err := runner.Verify(context.Background(), "tamper-pitfall")
+	require.NoError(t, err)
+	require.True(t, r2.Passed)
+
+	entries, err := state.LoadTrajectory(repo, "tamper-pitfall")
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	require.Equal(t, state.FailureKindTamper, entries[0].FailureKind)
+	require.Equal(t, []string{"new_test.go"}, entries[0].ViolatedFiles)
+	require.Equal(t, []string{"new_test.go"}, entries[0].RestoredFiles)
+	require.NotEqual(t, entries[0].DiffStat, entries[1].DiffStat)
+	require.Contains(t, entries[0].DiffStat, "violated: new_test.go")
+
+	rules, md, err := report.DistillTaskPitfalls(repo, "tamper-pitfall")
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	require.Equal(t, state.FailureKindTamper, rules[0].FailureKind)
+	require.Equal(t, []string{"new_test.go"}, rules[0].ViolatedFiles)
+	require.Equal(t, []string{"new_test.go"}, rules[0].RestoredFiles)
+	require.NotEqual(t, rules[0].FailDiffStat, rules[0].FixDiffStat)
+	require.Contains(t, md, "new_test.go")
+}
+
+func TestGateRunner_TamperAdviceDistinguishesRequiredDocsAndCircuitBreaker(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTempGitRepoForGate(t)
+	seedRequiredDocs(t, repo)
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.ProtectedRegex = []string{`_test\.go$`}
+	cfg.Gates.Stages = []config.StageConfig{{Name: "unit", Cmd: okCmd()}}
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	sb := sandbox.NewGitManager(repo)
+	runner := NewGateRunner(repo, cfg, sb)
+	require.NoError(t, InitTaskBaselines(repo, "doc-tamper", cfg))
+
+	designPath := filepath.Join(repo, ".loop", "DESIGN.md")
+	require.NoError(t, os.WriteFile(designPath, []byte("tampered 1\n"), 0o644))
+	r1, err := runner.Verify(context.Background(), "doc-tamper")
+	require.NoError(t, err)
+	require.Equal(t, DecisionRetry, r1.Decision)
+	require.Contains(t, r1.ActionableAdvice, "matched required_docs: .loop/DESIGN.md")
+	require.NotContains(t, r1.ActionableAdvice, "matched protected_regex:")
+
+	// Second consecutive tamper trips circuit breaker and still includes matched required_docs.
+	require.NoError(t, os.WriteFile(designPath, []byte("tampered 2\n"), 0o644))
+	r2, err := runner.Verify(context.Background(), "doc-tamper")
+	require.NoError(t, err)
+	require.Equal(t, DecisionStopCircuitBreaker, r2.Decision)
+	require.Contains(t, r2.ActionableAdvice, "CIRCUIT_TRIPPED")
+	require.Contains(t, r2.ActionableAdvice, "matched required_docs: .loop/DESIGN.md")
+	require.Contains(t, r2.ActionableAdvice, "not executed")
 }

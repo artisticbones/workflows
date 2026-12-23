@@ -24,14 +24,17 @@ const (
 // TrajectoryEntry captures a single gate verification outcome with a scalar reward label
 // persisted as one JSON line in .loop/state/<task>/trajectory.jsonl.
 type TrajectoryEntry struct {
-	Timestamp string  `json:"timestamp"`
-	TaskID    string  `json:"task_id"`
-	Phase     string  `json:"phase"`
-	Round     int     `json:"round,omitempty"`
-	ErrorSig  string  `json:"error_sig"`
-	ErrorTail string  `json:"error_tail,omitempty"`
-	Reward    float64 `json:"reward"`
-	DiffStat  string  `json:"diff_stat"`
+	Timestamp     string   `json:"timestamp"`
+	TaskID        string   `json:"task_id"`
+	Phase         string   `json:"phase"`
+	Round         int      `json:"round,omitempty"`
+	ErrorSig      string   `json:"error_sig"`
+	ErrorTail     string   `json:"error_tail,omitempty"`
+	Reward        float64  `json:"reward"`
+	DiffStat      string   `json:"diff_stat"`
+	FailureKind   string   `json:"failure_kind,omitempty"`
+	ViolatedFiles []string `json:"violated_files,omitempty"`
+	RestoredFiles []string `json:"restored_files,omitempty"`
 }
 
 // ComputeReward returns 1.0 for clean passes, 0.0 for normal failures, and -1.0 for

@@ -236,4 +236,5 @@ make verify-all   # 一键跑完以上全部门禁
 
 - **小功能 / 单模块修复 / 日常对话开发**：用 `looper mcp`（`loop_start` → 改代码 → `loop_verify` → `loop_report` → `loop_cleanup`）或 `looper run <task>`，无感享受 v2 的防篡改、AST 反作弊、去噪熔断与防坑蒸馏。
 - **跨多包的大需求 / 重构**：先按目录划分 `write_set` 写出 `BLUEPRINT.yaml`，用 `looper run --blueprint BLUEPRINT.yaml` 让调度器自动并发与防冲突合入。
+- **既有测试契约演进**（如接口从占位 `501` 升级为鉴权 `401`）：受不变量 I1 约束，不在任务工作树内放开修改白名单；请先在基线分支人工更新并提交相关测试与 `SPEC.md`，再启动 `loop_start` / `looper run`。
 - **合并代码前**：运行 `make verify-all` 跑通 `vet` + `-race` + `fuzz` + 双平台编译。

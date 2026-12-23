@@ -153,6 +153,47 @@ func TestGitManager_WorktreeLifecycle(t *testing.T) {
 	}
 }
 
+func TestGitManager_CheckpointSkipsEmptyCommit(t *testing.T) {
+	t.Parallel()
+
+	repo := initTempGitRepo(t)
+	mgr := NewGitManager(repo)
+	ctx := t.Context()
+
+	before, err := mgr.HeadCommit(ctx, repo)
+	require.NoError(t, err)
+
+	// Clean worktree: Checkpoint must skip creating an empty commit.
+	require.NoError(t, mgr.Checkpoint(ctx, repo, "loop: stage build passed"))
+	afterEmpty, err := mgr.HeadCommit(ctx, repo)
+	require.NoError(t, err)
+	require.Equal(t, before, afterEmpty)
+
+	// Real change: Checkpoint must commit it.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644))
+	require.NoError(t, mgr.Checkpoint(ctx, repo, "loop: stage unit passed"))
+	afterChange, err := mgr.HeadCommit(ctx, repo)
+	require.NoError(t, err)
+	require.NotEqual(t, before, afterChange)
+
+	subject, err := runGit(ctx, repo, "log", "-1", "--format=%s")
+	require.NoError(t, err)
+	require.Equal(t, "loop: stage unit passed", strings.TrimSpace(subject))
+
+	// Subsequent clean stage: still no empty commit.
+	require.NoError(t, mgr.Checkpoint(ctx, repo, "loop: stage build passed"))
+	afterSecondEmpty, err := mgr.HeadCommit(ctx, repo)
+	require.NoError(t, err)
+	require.Equal(t, afterChange, afterSecondEmpty)
+
+	// Create still records its initial snapshot commit even without changes.
+	wt, err := mgr.Create(ctx, "snap-empty")
+	require.NoError(t, err)
+	wtSubject, err := runGit(ctx, wt, "log", "-1", "--format=%s")
+	require.NoError(t, err)
+	require.Equal(t, initialSnapshot, strings.TrimSpace(wtSubject))
+}
+
 func TestGitManager_CreateDAGReplacesSafeLeftovers(t *testing.T) {
 	t.Parallel()
 
