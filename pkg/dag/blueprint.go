@@ -21,18 +21,28 @@ type Blueprint struct {
 	Name           string     `yaml:"name"`
 	BaseBranch     string     `yaml:"base_branch,omitempty"`
 	MaxConcurrency int        `yaml:"max_concurrency,omitempty"`
+	FailFast       *bool      `yaml:"fail_fast,omitempty"`
 	Nodes          []NodeSpec `yaml:"nodes"`
+}
+
+// EffectiveFailFast returns whether a node failure cancels unrelated running nodes (default true).
+func (b *Blueprint) EffectiveFailFast() bool {
+	if b != nil && b.FailFast != nil {
+		return *b.FailFast
+	}
+	return true
 }
 
 // NodeSpec describes one vertex in a Blueprint DAG.
 type NodeSpec struct {
-	ID              string   `yaml:"id"`
-	Description     string   `yaml:"description,omitempty"`
-	DependsOn       []string `yaml:"depends_on,omitempty"`
-	WriteSet        []string `yaml:"write_set,omitempty"`
-	GateCmd         string   `yaml:"gate_cmd"`
-	AllowEmpty      bool     `yaml:"allow_empty,omitempty"`
-	AllowEmptyTests bool     `yaml:"allow_empty_tests,omitempty"`
+	ID          string   `yaml:"id"`
+	Description string   `yaml:"description,omitempty"`
+	DependsOn   []string `yaml:"depends_on,omitempty"`
+	WriteSet    []string `yaml:"write_set,omitempty"`
+	GateCmd     string   `yaml:"gate_cmd"`
+	// AllowEmpty is a legacy alias for AllowEmptyTests; it does not control empty git diffs.
+	AllowEmpty      bool `yaml:"allow_empty,omitempty"`
+	AllowEmptyTests bool `yaml:"allow_empty_tests,omitempty"`
 }
 
 // LoadBlueprint reads, parses, and validates a BLUEPRINT.yaml file from disk.

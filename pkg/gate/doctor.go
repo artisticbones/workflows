@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/artisticbones/workflows/pkg/config"
@@ -13,20 +14,25 @@ import (
 
 // DoctorReport holds structured environment and config health diagnostics.
 type DoctorReport struct {
-	RootDir           string `json:"root_dir"`
-	GitOK             bool   `json:"git_ok"`
-	GitVersion        string `json:"git_version,omitempty"`
-	GitError          string `json:"git_error,omitempty"`
-	IsGitRepo         bool   `json:"is_git_repo"`
-	ConfigOK          bool   `json:"config_ok"`
-	ConfigError       string `json:"config_error,omitempty"`
-	TestCmd           string `json:"test_cmd,omitempty"`
-	MaxRounds         int    `json:"max_rounds,omitempty"`
-	TestCmdBinary     string `json:"test_cmd_binary,omitempty"`
-	TestCmdExecutable bool   `json:"test_cmd_executable"`
-	TestCmdError      string `json:"test_cmd_error,omitempty"`
-	RequiredDocsOK    bool   `json:"required_docs_ok"`
-	RequiredDocsError string `json:"required_docs_error,omitempty"`
+	RootDir           string   `json:"root_dir"`
+	GitOK             bool     `json:"git_ok"`
+	GitVersion        string   `json:"git_version,omitempty"`
+	GitError          string   `json:"git_error,omitempty"`
+	IsGitRepo         bool     `json:"is_git_repo"`
+	ConfigOK          bool     `json:"config_ok"`
+	ConfigError       string   `json:"config_error,omitempty"`
+	TestCmd           string   `json:"test_cmd,omitempty"`
+	MaxRounds         int      `json:"max_rounds,omitempty"`
+	TestCmdBinary     string   `json:"test_cmd_binary,omitempty"`
+	TestCmdExecutable bool     `json:"test_cmd_executable"`
+	TestCmdError      string   `json:"test_cmd_error,omitempty"`
+	AgentDefault      string   `json:"agent_default,omitempty"`
+	AgentBinary       string   `json:"agent_binary,omitempty"`
+	AgentExecutable   bool     `json:"agent_executable"`
+	AgentError        string   `json:"agent_error,omitempty"`
+	AgentAlternatives []string `json:"agent_alternatives,omitempty"`
+	RequiredDocsOK    bool     `json:"required_docs_ok"`
+	RequiredDocsError string   `json:"required_docs_error,omitempty"`
 }
 
 // Healthy returns true when all mandatory checks pass.
@@ -40,7 +46,42 @@ func (r *DoctorReport) Healthy() bool {
 	return true
 }
 
-// RunDoctor checks git, git work-tree status, config validity, and test_cmd executability.
+// CheckAgentExecutable validates that agentName (or cfg.Agents.Default) resolves to an executable CLI.
+// It returns the resolved agent name, binary, installed alternative agent names, and any lookup error.
+func CheckAgentExecutable(rootDir string, cfg *config.Config, agentName string) (string, string, []string, error) {
+	if cfg == nil {
+		return "", "", nil, fmt.Errorf("config is required")
+	}
+	if strings.TrimSpace(agentName) == "" {
+		agentName = cfg.Agents.Default
+	}
+	resolved, tpl, ok := config.ResolveAgentCommand(cfg.Agents.Commands, agentName)
+	alternatives := findInstalledAgents(rootDir, cfg.Agents.Commands, resolved)
+	if !ok {
+		return agentName, "", alternatives, fmt.Errorf("agent %q is not configured in agents.commands", agentName)
+	}
+	bin := tpl[0]
+	if err := checkExecutable(rootDir, bin); err != nil {
+		return resolved, bin, alternatives, err
+	}
+	return resolved, bin, alternatives, nil
+}
+
+func findInstalledAgents(rootDir string, commands map[string][]string, exclude string) []string {
+	var found []string
+	for name, tpl := range commands {
+		if name == exclude || len(tpl) == 0 {
+			continue
+		}
+		if err := checkExecutable(rootDir, tpl[0]); err == nil {
+			found = append(found, name)
+		}
+	}
+	slices.Sort(found)
+	return found
+}
+
+// RunDoctor checks git, git work-tree status, config validity, agent CLI, and test_cmd executability.
 func RunDoctor(ctx context.Context, rootDir string) *DoctorReport {
 	rep := &DoctorReport{RootDir: rootDir}
 
@@ -80,6 +121,16 @@ func RunDoctor(ctx context.Context, rootDir string) *DoctorReport {
 	rep.TestCmdBinary = strings.Join(binaries, ", ")
 	rep.TestCmdError = strings.Join(problems, "; ")
 	rep.TestCmdExecutable = len(problems) == 0
+	if resolved, bin, alts, agentErr := CheckAgentExecutable(rootDir, cfg, cfg.Agents.Default); agentErr != nil {
+		rep.AgentDefault = resolved
+		rep.AgentBinary = bin
+		rep.AgentAlternatives = alts
+		rep.AgentError = agentErr.Error()
+	} else {
+		rep.AgentDefault = resolved
+		rep.AgentBinary = bin
+		rep.AgentExecutable = true
+	}
 	if err := cfg.Gates.ValidateRequiredDocs(rootDir); err != nil {
 		rep.RequiredDocsError = err.Error()
 	} else {

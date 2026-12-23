@@ -500,3 +500,182 @@ func TestScheduler_CircuitBreakerTripsAfterRepeatedGateFailures(t *testing.T) {
 		require.Equal(t, i+1, h.BreakerState.ConsecutiveSameError)
 	}
 }
+
+func TestScheduler_FailFastFalseSkipsDependentsAndCompletesIndependent(t *testing.T) {
+	t.Parallel()
+
+	bp := &Blueprint{
+		Version:        "1",
+		Name:           "no-fail-fast",
+		MaxConcurrency: 2,
+		Nodes: []NodeSpec{
+			{ID: "B1_FAIL", WriteSet: []string{"b1/"}},
+			{ID: "B2_DEP", DependsOn: []string{"B1_FAIL"}, WriteSet: []string{"b2/"}},
+			{ID: "B3_OK", WriteSet: []string{"b3/"}},
+		},
+	}
+	failFast := false
+	res, err := NewScheduler(Options{
+		FailFast: &failFast,
+		Runner: func(_ context.Context, node NodeSpec) (string, error) {
+			if node.ID == "B1_FAIL" {
+				return "", fmt.Errorf("boom")
+			}
+			time.Sleep(20 * time.Millisecond)
+			return "ok", nil
+		},
+	}).Run(context.Background(), bp)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "B1_FAIL")
+
+	byID := make(map[string]NodeResult, len(res.Nodes))
+	for _, n := range res.Nodes {
+		byID[n.ID] = n
+	}
+	require.ErrorContains(t, byID["B1_FAIL"].Err, "boom")
+	require.ErrorContains(t, byID["B2_DEP"].Err, "skipped")
+	require.NoError(t, byID["B3_OK"].Err)
+	require.Equal(t, "ok", byID["B3_OK"].Output)
+}
+
+func TestScheduler_FailedNodeSavesBackupPatchAndCleansWorktree(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test User")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# patch dag\n"), 0o644))
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "initial commit")
+
+	gateCmd := "echo fail & exit /b 1"
+	if runtime.GOOS != "windows" {
+		gateCmd = "echo fail; exit 1"
+	}
+	agent := &recordingAgent{write: func(dir string) error {
+		return os.WriteFile(filepath.Join(dir, "wip.go"), []byte("package wip\nfunc Keep() {}\n"), 0o644)
+	}}
+	_, err := NewScheduler(Options{
+		RootDir:     repo,
+		Config:      config.DefaultConfig(),
+		AgentName:   "test-agent",
+		AgentRunner: agent,
+	}).Run(context.Background(), &Blueprint{
+		Version: "1",
+		Name:    "patch-dag",
+		Nodes: []NodeSpec{{
+			ID:       "N1_PATCH",
+			WriteSet: []string{"wip.go"},
+			GateCmd:  gateCmd,
+		}},
+	})
+	require.Error(t, err)
+	dir, _ := archivedNode(t, repo, "N1_PATCH")
+	patchBytes, readErr := os.ReadFile(filepath.Join(dir, "changes.patch"))
+	require.NoError(t, readErr)
+	require.Contains(t, string(patchBytes), "wip.go")
+	require.Contains(t, string(patchBytes), "func Keep() {}")
+}
+
+func TestScheduler_EmptyTestsHintUsesAllowEmptyTests(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test User")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# empty hint\n"), 0o644))
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "initial commit")
+
+	gateCmd := "echo [no test files]"
+	_, err := NewScheduler(Options{
+		RootDir: repo,
+		Config:  config.DefaultConfig(),
+	}).Run(context.Background(), &Blueprint{
+		Version: "1",
+		Name:    "empty-hint",
+		Nodes: []NodeSpec{{
+			ID:      "N1_EMPTY",
+			GateCmd: gateCmd,
+		}},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "allow_empty_tests: true")
+}
+
+func TestScheduler_ProtectNewFilesDeadlockPreflight(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "pkg", "fresh"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "pkg", "fresh", "code.go"), []byte("package fresh\n"), 0o644))
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	gitRun("init")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test User")
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "initial commit")
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.ProtectNewFiles = true
+	agent := &recordingAgent{}
+	_, err := NewScheduler(Options{
+		RootDir:     repo,
+		Config:      cfg,
+		AgentName:   "test-agent",
+		AgentRunner: agent,
+	}).Run(context.Background(), &Blueprint{
+		Version: "1",
+		Name:    "deadlock-dag",
+		Nodes: []NodeSpec{{
+			ID:       "N1_FRESH",
+			WriteSet: []string{"pkg/fresh/", ".loop/SPEC.md"},
+			GateCmd:  "go test ./pkg/fresh/...",
+		}},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "config conflict")
+	require.Equal(t, 0, agent.calls, "agent must not start on deadlocked config")
+
+	// Non-test gate_cmd and non-test protected_regex must not trigger a false deadlock.
+	cfgNonTest := config.DefaultConfig()
+	cfgNonTest.Gates.ProtectNewFiles = true
+	cfgNonTest.Gates.ProtectedRegex = []string{`\.lock$`}
+	require.NoError(t, checkProtectedNewTestDeadlock(repo, NodeSpec{
+		ID:       "N2_LOCK",
+		WriteSet: []string{"pkg/fresh/"},
+		GateCmd:  "go test ./pkg/fresh/...",
+	}, cfgNonTest))
+	require.NoError(t, checkProtectedNewTestDeadlock(repo, NodeSpec{
+		ID:       "N3_BUILD",
+		WriteSet: []string{"pkg/fresh/"},
+		GateCmd:  "go build ./pkg/fresh/...",
+	}, cfg))
+}

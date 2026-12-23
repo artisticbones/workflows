@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/artisticbones/workflows/internal/executil"
+	"github.com/artisticbones/workflows/internal/runlog"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/state"
 )
@@ -52,27 +53,15 @@ func (r *Runner) ExecuteAudit(ctx context.Context, agentName, workDir, promptFil
 	return r.executeWithCommands(ctx, r.Config.Agents.AuditCommands, "agents.audit_commands", agentName, workDir, promptFile)
 }
 
-var agentAliases = map[string]string{
-	"antigravity": "agy",
-}
-
 func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]string, configKey, agentName, workDir, promptFile string) (string, error) {
 	if agentName == "" {
 		agentName = r.Config.Agents.Default
 	}
-	tpl, ok := commands[agentName]
-	if (!ok || len(tpl) == 0) && agentName != "" {
-		if canonical, hasAlias := agentAliases[strings.ToLower(strings.TrimSpace(agentName))]; hasAlias {
-			if aliasTpl, aliasOK := commands[canonical]; aliasOK && len(aliasTpl) > 0 {
-				agentName = canonical
-				tpl = aliasTpl
-				ok = true
-			}
-		}
-	}
-	if !ok || len(tpl) == 0 {
+	resolved, tpl, ok := config.ResolveAgentCommand(commands, agentName)
+	if !ok {
 		return "", fmt.Errorf("unsupported agent %q: not configured in %s", agentName, configKey)
 	}
+	agentName = resolved
 
 	promptBytes, err := os.ReadFile(promptFile)
 	if err != nil {
@@ -121,8 +110,14 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 	}
 
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	activity := runlog.ActivityFrom(ctx)
+	if activity != nil {
+		cmd.Stdout = &countingWriter{buf: &stdout, record: activity.AddStdout}
+		cmd.Stderr = &countingWriter{buf: &stderr, record: activity.AddStderr}
+	} else {
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+	}
 
 	if err := cmd.Run(); err != nil {
 		output := joinOutput(stdout.String(), stderr.String())
@@ -200,4 +195,17 @@ func joinOutput(stdout, stderr string) string {
 		return stdout
 	}
 	return stdout + "\n" + stderr
+}
+
+type countingWriter struct {
+	buf    *bytes.Buffer
+	record func(int)
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if n > 0 && w.record != nil {
+		w.record(n)
+	}
+	return n, err
 }

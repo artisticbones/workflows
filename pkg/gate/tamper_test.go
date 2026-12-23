@@ -193,18 +193,25 @@ func TestGateRunner_TamperTrajectoryAndPitfallsKeepViolatedFiles(t *testing.T) {
 	runner := NewGateRunner(repo, cfg, sb)
 	require.NoError(t, InitTaskBaselines(repo, "tamper-pitfall", cfg))
 
-	// Modify a production file and add an untracked protected test file.
+	// Modify a production file and add an untracked protected test file: allowed by default.
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n// changed\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "new_test.go"), []byte("package app\n// new test\n"), 0o644))
 
+	r0, err := runner.Verify(context.Background(), "tamper-pitfall")
+	require.NoError(t, err)
+	require.True(t, r0.Passed, "newly added test file must be allowed by default")
+	require.FileExists(t, filepath.Join(repo, "new_test.go"))
+
+	// Now tamper with the existing baseline test file app_test.go.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "app_test.go"), []byte("package app\n// tampered\n"), 0o644))
 	r1, err := runner.Verify(context.Background(), "tamper-pitfall")
 	require.NoError(t, err)
 	require.Equal(t, DecisionRetry, r1.Decision)
 	require.Equal(t, state.FailureKindTamper, r1.FailureKind)
-	require.Equal(t, []string{"new_test.go"}, r1.ViolatedFiles)
-	require.Equal(t, []string{"new_test.go"}, r1.RestoredFiles)
+	require.Equal(t, []string{"app_test.go"}, r1.ViolatedFiles)
+	require.Equal(t, []string{"app_test.go"}, r1.RestoredFiles)
 	require.Contains(t, r1.ActionableAdvice, "not executed")
-	require.Contains(t, r1.ActionableAdvice, "new_test.go")
+	require.Contains(t, r1.ActionableAdvice, "app_test.go")
 	require.Contains(t, r1.ActionableAdvice, `_test\.go$`)
 
 	// Next round passes with the same production file change.
@@ -214,21 +221,49 @@ func TestGateRunner_TamperTrajectoryAndPitfallsKeepViolatedFiles(t *testing.T) {
 
 	entries, err := state.LoadTrajectory(repo, "tamper-pitfall")
 	require.NoError(t, err)
-	require.Len(t, entries, 2)
-	require.Equal(t, state.FailureKindTamper, entries[0].FailureKind)
-	require.Equal(t, []string{"new_test.go"}, entries[0].ViolatedFiles)
-	require.Equal(t, []string{"new_test.go"}, entries[0].RestoredFiles)
-	require.NotEqual(t, entries[0].DiffStat, entries[1].DiffStat)
-	require.Contains(t, entries[0].DiffStat, "violated: new_test.go")
+	require.Len(t, entries, 3)
+	require.Equal(t, state.FailureKindTamper, entries[1].FailureKind)
+	require.Equal(t, []string{"app_test.go"}, entries[1].ViolatedFiles)
+	require.Equal(t, []string{"app_test.go"}, entries[1].RestoredFiles)
+	require.NotEqual(t, entries[1].DiffStat, entries[2].DiffStat)
+	require.Contains(t, entries[1].DiffStat, "violated: app_test.go")
 
 	rules, md, err := report.DistillTaskPitfalls(repo, "tamper-pitfall")
 	require.NoError(t, err)
 	require.Len(t, rules, 1)
 	require.Equal(t, state.FailureKindTamper, rules[0].FailureKind)
-	require.Equal(t, []string{"new_test.go"}, rules[0].ViolatedFiles)
-	require.Equal(t, []string{"new_test.go"}, rules[0].RestoredFiles)
+	require.Equal(t, []string{"app_test.go"}, rules[0].ViolatedFiles)
+	require.Equal(t, []string{"app_test.go"}, rules[0].RestoredFiles)
 	require.NotEqual(t, rules[0].FailDiffStat, rules[0].FixDiffStat)
-	require.Contains(t, md, "new_test.go")
+	require.Contains(t, md, "app_test.go")
+}
+
+func TestGateRunner_ProtectNewFilesOptInBlocksNewTest(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initTempGitRepoForGate(t)
+	seedRequiredDocs(t, repo)
+
+	cfg := config.DefaultConfig()
+	cfg.Gates.LintCmd = ""
+	cfg.Gates.ProtectNewFiles = true
+	cfg.Gates.Stages = []config.StageConfig{{Name: "unit", Cmd: okCmd()}}
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	sb := sandbox.NewGitManager(repo)
+	runner := NewGateRunner(repo, cfg, sb)
+	require.NoError(t, InitTaskBaselines(repo, "optin-new", cfg))
+
+	newTest := filepath.Join(repo, "added_test.go")
+	require.NoError(t, os.WriteFile(newTest, []byte("package app\n"), 0o644))
+
+	res, err := runner.Verify(context.Background(), "optin-new")
+	require.NoError(t, err)
+	require.Equal(t, DecisionRetry, res.Decision)
+	require.Equal(t, state.FailureKindTamper, res.FailureKind)
+	require.Equal(t, []string{"added_test.go"}, res.ViolatedFiles)
+	require.NoFileExists(t, newTest)
 }
 
 func TestGateRunner_TamperAdviceDistinguishesRequiredDocsAndCircuitBreaker(t *testing.T) {

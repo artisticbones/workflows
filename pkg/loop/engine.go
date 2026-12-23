@@ -187,8 +187,10 @@ func (lr *loopRunner) resumeInterruptedAgent(ctx context.Context) error {
 }
 
 func (lr *loopRunner) executeAgentOrPause(ctx context.Context, run state.ResumeState) error {
-	finish := runlog.Start(ctx, "agent", "task", lr.opts.TaskName, "agent", run.Agent, "stage", run.Stage, "round", run.Round)
-	_, err := lr.agentRunner.Execute(ctx, run.Agent, lr.wtPath, run.PromptFile)
+	agentCtx, activity := runlog.WithActivity(ctx)
+	probe := sandbox.AgentProgressProbe(ctx, lr.wtPath, activity)
+	finish := runlog.StartWithProbe(agentCtx, "agent", probe, "task", lr.opts.TaskName, "agent", run.Agent, "stage", run.Stage, "round", run.Round)
+	_, err := lr.agentRunner.Execute(agentCtx, run.Agent, lr.wtPath, run.PromptFile)
 	finish(err)
 	if err == nil {
 		return nil

@@ -55,6 +55,7 @@ func TestGitManager_GuardProtected(t *testing.T) {
 		modifyFile   string
 		stage        bool
 		newFile      bool
+		protectNew   bool
 		patterns     []string
 		wantViolated []string
 	}{
@@ -72,20 +73,38 @@ func TestGitManager_GuardProtected(t *testing.T) {
 			wantViolated: []string{".loop/SPEC.md"},
 		},
 		{
-			name:         "AC-02c removes newly added and staged protected test file without error",
+			name:         "AC-02c allows newly added and staged protected test file by default",
 			modifyFile:   "new_test.go",
 			stage:        true,
 			newFile:      true,
 			patterns:     []string{`_test\.go$`},
-			wantViolated: []string{"new_test.go"},
+			wantViolated: nil,
 		},
 		{
-			name:         "AC-02d removes newly added untracked protected test file",
+			name:         "AC-02d allows newly added untracked protected test file by default",
 			modifyFile:   "untracked_test.go",
 			stage:        false,
 			newFile:      true,
 			patterns:     []string{`_test\.go$`},
-			wantViolated: []string{"untracked_test.go"},
+			wantViolated: nil,
+		},
+		{
+			name:         "AC-02e removes newly added staged protected test file when protect_new_files is true",
+			modifyFile:   "new_optin_test.go",
+			stage:        true,
+			newFile:      true,
+			protectNew:   true,
+			patterns:     []string{`_test\.go$`},
+			wantViolated: []string{"new_optin_test.go"},
+		},
+		{
+			name:         "AC-02f removes newly added untracked protected test file when protect_new_files is true",
+			modifyFile:   "untracked_optin_test.go",
+			stage:        false,
+			newFile:      true,
+			protectNew:   true,
+			patterns:     []string{`_test\.go$`},
+			wantViolated: []string{"untracked_optin_test.go"},
 		},
 	}
 
@@ -101,20 +120,65 @@ func TestGitManager_GuardProtected(t *testing.T) {
 			}
 
 			mgr := NewGitManager(repo)
-			violated, err := mgr.GuardProtected(context.Background(), repo, tt.patterns)
+			var (
+				violated []string
+				err      error
+			)
+			if tt.protectNew {
+				violated, err = mgr.GuardProtectedWithOptions(context.Background(), repo, tt.patterns, true)
+			} else {
+				violated, err = mgr.GuardProtected(context.Background(), repo, tt.patterns)
+			}
 			require.NoError(t, err)
 			require.Equal(t, tt.wantViolated, violated)
 
+			if tt.newFile && !tt.protectNew {
+				require.FileExists(t, target)
+				return
+			}
 			statusOut, err := runGit(context.Background(), repo, "status", "--porcelain")
 			require.NoError(t, err)
 			require.Empty(t, strings.TrimSpace(statusOut))
 
-			if tt.newFile {
+			if tt.newFile && tt.protectNew {
 				_, statErr := os.Stat(target)
 				require.True(t, os.IsNotExist(statErr))
 			}
 		})
 	}
+}
+
+func TestGitManager_SavePatch(t *testing.T) {
+	t.Parallel()
+
+	repo := initTempGitRepo(t)
+	mgr := NewGitManager(repo)
+	ctx := t.Context()
+	base, err := mgr.HeadCommit(ctx, repo)
+	require.NoError(t, err)
+
+	patchPath := filepath.Join(repo, ".loop", "state", "t1", "changes.patch")
+	saved, err := mgr.SavePatch(ctx, repo, base, patchPath)
+	require.NoError(t, err)
+	require.False(t, saved)
+	require.NoFileExists(t, patchPath)
+
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "foo_test.go"), []byte("package main\n// updated\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "brand_new.go"), []byte("package main\nfunc Hi() {}\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, ".loop", "state", "t1"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".loop", "state", "t1", "evidence.json"), []byte("{}"), 0o644))
+
+	saved, err = mgr.SavePatch(ctx, repo, base, patchPath)
+	require.NoError(t, err)
+	require.True(t, saved)
+	raw, err := os.ReadFile(patchPath)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "foo_test.go")
+	require.Contains(t, text, "// updated")
+	require.Contains(t, text, "brand_new.go")
+	require.Contains(t, text, "func Hi() {}")
+	require.NotContains(t, text, "evidence.json")
 }
 
 func TestGitManager_WorktreeLifecycle(t *testing.T) {

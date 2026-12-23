@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-kit/log/level"
 
@@ -223,6 +224,41 @@ func (m *GitManager) ChangedFiles(ctx context.Context, worktreePath, sinceCommit
 	return files, nil
 }
 
+// DirtyFileCount returns the number of uncommitted or untracked files in worktreePath (excluding .loop/state/).
+func DirtyFileCount(ctx context.Context, worktreePath string) (int, error) {
+	out, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return 0, fmt.Errorf("count dirty files: %w", err)
+	}
+	statePrefix := config.LoopDirName + "/state/"
+	count := 0
+	for _, line := range strings.Split(out, "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		file := filepath.ToSlash(strings.TrimSpace(line[3:]))
+		if file == "" || strings.HasPrefix(file, statePrefix) {
+			continue
+		}
+		count++
+	}
+	return count, nil
+}
+
+// AgentProgressProbe returns a heartbeat probe reporting redacted I/O activity and worktree dirty count.
+// The git status check is bounded by a short timeout so it cannot stall finish() on exit.
+func AgentProgressProbe(ctx context.Context, workDir string, activity *runlog.Activity) func() []any {
+	return func() []any {
+		kvs := activity.Fields()
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if dirty, err := DirtyFileCount(probeCtx, workDir); err == nil {
+			kvs = append(kvs, "dirty_files", dirty)
+		}
+		return kvs
+	}
+}
+
 // FileHistory reports whether file already existed at baseCommit (historical code) and its last commit summary.
 func (m *GitManager) FileHistory(ctx context.Context, worktreePath, baseCommit, file string) (bool, string) {
 	if m == nil {
@@ -243,8 +279,15 @@ func (m *GitManager) FileHistory(ctx context.Context, worktreePath, baseCommit, 
 	return true, strings.TrimSpace(out)
 }
 
-// GuardProtected checks unstaged and staged git diffs and reverts any modified file matching patterns.
+// GuardProtected checks unstaged and staged git diffs and reverts any baseline (HEAD) file matching patterns.
+// Newly created files are allowed by default to stay consistent with SHA-256 baseline tamper checks.
 func (m *GitManager) GuardProtected(ctx context.Context, worktreePath string, patterns []string) ([]string, error) {
+	return m.GuardProtectedWithOptions(ctx, worktreePath, patterns, false)
+}
+
+// GuardProtectedWithOptions checks protected files matching patterns. When protectNewFiles is true,
+// newly added staged and untracked matching files are also deleted and reported as violations.
+func (m *GitManager) GuardProtectedWithOptions(ctx context.Context, worktreePath string, patterns []string, protectNewFiles bool) ([]string, error) {
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	for _, p := range patterns {
 		re, err := regexp.Compile(p)
@@ -262,15 +305,19 @@ func (m *GitManager) GuardProtected(ctx context.Context, worktreePath string, pa
 	if err != nil {
 		return nil, fmt.Errorf("git diff --cached: %w", err)
 	}
-	untrackedOut, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard")
-	if err != nil {
-		return nil, fmt.Errorf("git ls-files: %w", err)
+	sources := []string{unstagedOut, stagedOut}
+	if protectNewFiles {
+		untrackedOut, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard")
+		if err != nil {
+			return nil, fmt.Errorf("git ls-files: %w", err)
+		}
+		sources = append(sources, untrackedOut)
 	}
 
 	statePrefix := config.LoopDirName + "/state/"
 	seen := make(map[string]struct{})
 	var candidates []string
-	for _, raw := range []string{unstagedOut, stagedOut, untrackedOut} {
+	for _, raw := range sources {
 		for _, line := range strings.Split(raw, "\n") {
 			file := strings.TrimSpace(line)
 			if file == "" || strings.HasPrefix(filepath.ToSlash(file), statePrefix) {
@@ -289,22 +336,79 @@ func (m *GitManager) GuardProtected(ctx context.Context, worktreePath string, pa
 		if !matchesAny(normalized, compiled) {
 			continue
 		}
-		if _, err := runGit(ctx, worktreePath, "reset", "HEAD", "--", file); err != nil {
-			return violated, fmt.Errorf("unstage protected file %s: %w", file, err)
-		}
 		if _, headErr := runGit(ctx, worktreePath, "cat-file", "-e", "HEAD:"+normalized); headErr == nil {
+			if _, err := runGit(ctx, worktreePath, "reset", "HEAD", "--", file); err != nil {
+				return violated, fmt.Errorf("unstage protected file %s: %w", file, err)
+			}
 			if _, err := runGit(ctx, worktreePath, "checkout", "--", file); err != nil {
 				return violated, fmt.Errorf("revert protected file %s: %w", file, err)
 			}
-		} else {
-			target := filepath.Join(worktreePath, filepath.FromSlash(file))
-			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-				return violated, fmt.Errorf("remove newly staged protected file %s: %w", file, err)
-			}
+			violated = append(violated, file)
+			continue
+		}
+		if !protectNewFiles {
+			continue
+		}
+		if _, err := runGit(ctx, worktreePath, "reset", "HEAD", "--", file); err != nil {
+			return violated, fmt.Errorf("unstage protected file %s: %w", file, err)
+		}
+		target := filepath.Join(worktreePath, filepath.FromSlash(file))
+		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+			return violated, fmt.Errorf("remove newly added protected file %s: %w", file, err)
 		}
 		violated = append(violated, file)
 	}
 	return violated, nil
+}
+
+// SavePatch writes a unified binary diff of tracked changes since baseCommit and untracked files
+// (excluding .loop/state/) to destPath. It returns (false, nil) when there are no changes to save.
+func (m *GitManager) SavePatch(ctx context.Context, worktreePath, baseCommit, destPath string) (bool, error) {
+	ref := strings.TrimSpace(baseCommit)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	stateExclude := ":(exclude,glob)**/" + config.LoopDirName + "/state/**"
+	var patch bytes.Buffer
+	trackedDiff, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "diff", "--binary", ref, "--", ".", stateExclude)
+	if err != nil {
+		return false, fmt.Errorf("generate tracked diff against %s: %w", ref, err)
+	}
+	patch.WriteString(trackedDiff)
+
+	untrackedOut, err := runGit(ctx, worktreePath, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard")
+	if err != nil {
+		return false, fmt.Errorf("list untracked files for patch: %w", err)
+	}
+	statePrefix := config.LoopDirName + "/state/"
+	for _, line := range strings.Split(untrackedOut, "\n") {
+		file := strings.TrimSpace(line)
+		if file == "" || strings.HasPrefix(filepath.ToSlash(file), statePrefix) {
+			continue
+		}
+		diff, diffErr := runGitAllowExitOne(ctx, worktreePath, "-c", "core.quotepath=false", "diff", "--no-index", "--binary", "--", "/dev/null", file)
+		if diffErr != nil {
+			_ = level.Warn(runlog.From(ctx)).Log("msg", "skipping unreadable untracked file in backup patch", "file", file, "err", diffErr.Error())
+			continue
+		}
+		patch.WriteString(diff)
+	}
+	if patch.Len() == 0 {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return false, fmt.Errorf("mkdir patch dir: %w", err)
+	}
+	tmp := destPath + ".tmp"
+	if err := os.WriteFile(tmp, patch.Bytes(), 0o600); err != nil {
+		return false, fmt.Errorf("write temp patch %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, destPath); err != nil {
+		// Best-effort temp cleanup; preserve the rename error as the primary failure.
+		_ = os.Remove(tmp)
+		return false, fmt.Errorf("finalize patch %s: %w", destPath, err)
+	}
+	return true, nil
 }
 
 // CheckVerifiedHead rejects stale or missing verification evidence.
@@ -378,7 +482,7 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 		args = append(args, "--force")
 	}
 	args = append(args, wtPath)
-	if _, err := runGit(ctx, m.RootDir, args...); err != nil {
+	if err := removeWorktreeWithRetry(ctx, m.RootDir, args); err != nil {
 		return fmt.Errorf("remove worktree: %w", err)
 	}
 
@@ -390,7 +494,7 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 	if force {
 		delFlag = "-D"
 	}
-	if _, err := runGit(ctx, m.RootDir, "branch", delFlag, branch); err != nil {
+	if err := removeWorktreeWithRetry(ctx, m.RootDir, []string{"branch", delFlag, branch}); err != nil {
 		return fmt.Errorf("delete branch %s: %w", branch, err)
 	}
 	_ = level.Info(logger).Log("msg", "worktree cleaned", "branch", branch, "merged", merged)
@@ -406,13 +510,48 @@ func matchesAny(s string, patterns []*regexp.Regexp) bool {
 	return false
 }
 
+func removeWorktreeWithRetry(ctx context.Context, rootDir string, args []string) error {
+	backoffs := []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second}
+	var err error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if _, err = runGit(ctx, rootDir, args...); err == nil {
+			return nil
+		}
+		if attempt == len(backoffs) {
+			break
+		}
+		timer := time.NewTimer(backoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+	}
+	return err
+}
+
+func runGitAllowExitOne(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitExit(ctx, dir, true, args...)
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitExit(ctx, dir, false, args...)
+}
+
+func runGitExit(ctx context.Context, dir string, allowExitOne bool, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if allowExitOne {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+				return stdout.String(), nil
+			}
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())

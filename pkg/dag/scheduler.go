@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -54,6 +55,7 @@ type Options struct {
 	RootDir        string
 	WorktreeDir    string
 	MaxConcurrency int
+	FailFast       *bool
 	Runner         NodeRunner
 	Config         *config.Config
 	AgentName      string
@@ -195,20 +197,29 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	failFast := bp.EffectiveFailFast()
+	if s.opts.FailFast != nil {
+		failFast = *s.opts.FailFast
+	}
+
 	running := make(map[string]NodeSpec)
+	skipped := make(map[string]bool)
 	results := make([]NodeResult, 0, len(bp.Nodes))
 	maxObserved := 0
-	var firstErr error
+	var nodeErrs []error
 
 	for {
 		// Dispatch as many disjoint ready nodes as concurrency allows.
-		for firstErr == nil && runCtx.Err() == nil && len(running) < maxConc {
+		for (!failFast || len(nodeErrs) == 0) && runCtx.Err() == nil && len(running) < maxConc {
 			pickIdx := findDisjointReadyIndex(q.ready, q.nodes, running)
 			if pickIdx < 0 {
 				break
 			}
 			nodeID := q.ready[pickIdx]
 			q.ready = append(q.ready[:pickIdx], q.ready[pickIdx+1:]...)
+			if skipped[nodeID] {
+				continue
+			}
 			node := q.nodes[nodeID]
 			running[nodeID] = node
 			if len(running) > maxObserved {
@@ -234,8 +245,8 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 				Nodes:                  results,
 				MaxObservedConcurrency: maxObserved,
 			}
-			if firstErr != nil {
-				return res, firstErr
+			if len(nodeErrs) > 0 {
+				return res, errors.Join(nodeErrs...)
 			}
 			if ctx.Err() != nil {
 				return res, ctx.Err()
@@ -253,10 +264,21 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 				"node", result.ID,
 				"duration", result.Duration,
 				"canceled", errors.Is(result.Err, context.Canceled),
+				"err", result.Err.Error(),
 			)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("dag node %q failed: %w", result.ID, result.Err)
-				cancel()
+			nodeErrs = append(nodeErrs, fmt.Errorf("dag node %q failed: %w", result.ID, result.Err))
+			if failFast {
+				if len(nodeErrs) == 1 {
+					cancel()
+				}
+			} else {
+				for _, depID := range q.markDependentsSkipped(result.ID, skipped) {
+					results = append(results, NodeResult{
+						ID:  depID,
+						Err: fmt.Errorf("skipped: upstream dependency %q failed", result.ID),
+					})
+					_ = level.Warn(s.opts.Logger).Log("msg", "skipping dag node due to failed upstream", "node", depID, "failed_upstream", result.ID)
+				}
 			}
 			continue
 		}
@@ -268,6 +290,22 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 		)
 		q.complete(result.ID)
 	}
+}
+
+func (q *nodeQueue) markDependentsSkipped(failedID string, skipped map[string]bool) []string {
+	var newlySkipped []string
+	queue := append([]string(nil), q.dependents[failedID]...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if skipped[id] {
+			continue
+		}
+		skipped[id] = true
+		newlySkipped = append(newlySkipped, id)
+		queue = append(queue, q.dependents[id]...)
+	}
+	return newlySkipped
 }
 
 func findDisjointReadyIndex(ready []string, nodesByID map[string]NodeSpec, running map[string]NodeSpec) int {
@@ -322,11 +360,47 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 	}
 	// Capture the checkout before the agent can commit or change anything.
 	finalCtx := context.WithoutCancel(ctx)
+	var (
+		base         string
+		output       string
+		runErr       error
+		cleanedUp    bool
+		preserveTree bool
+	)
+	cleanupWithBackup := func(logMsg string) error {
+		patchPath := filepath.Join(filepath.Dir(state.EvidencePath(wtPath, taskName)), "changes.patch")
+		saved, patchErr := sb.SavePatch(finalCtx, wtPath, base, patchPath)
+		if patchErr != nil {
+			_ = level.Warn(logger).Log("msg", "failed to save backup patch", "err", patchErr.Error())
+		} else if saved {
+			_ = level.Info(logger).Log("msg", "backup patch saved", "path", patchPath)
+		}
+		s.gitMu.Lock()
+		cleanupErr := sb.Cleanup(finalCtx, taskName, false, true)
+		s.gitMu.Unlock()
+		cleanedUp = true
+		if cleanupErr != nil {
+			_ = level.Error(logger).Log("msg", logMsg, "worktree", wtPath, "err", cleanupErr.Error())
+		}
+		return cleanupErr
+	}
+	defer func() {
+		if cleanedUp || preserveTree {
+			return
+		}
+		_ = cleanupWithBackup("deferred worktree cleanup failed")
+	}()
+
 	gateRunner := gate.NewGateRunner(wtPath, gateCfg, sb)
 	gateRunner.AllowedWriteSet = node.WriteSet
+	gateRunner.EmptyTestHint = "allow_empty_tests: true"
 	gateRunner.DeferReport = true
-	base, runErr := gateRunner.InitWorktree(finalCtx, taskName)
-	var output string
+	base, runErr = gateRunner.InitWorktree(finalCtx, taskName)
+	if runErr == nil {
+		if err := checkProtectedNewTestDeadlock(wtPath, node, gateCfg); err != nil {
+			runErr = err
+		}
+	}
 	if runErr == nil {
 		execution.FailurePhase = "gate"
 		if s.opts.AgentRunner != nil {
@@ -340,29 +414,124 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 	}
 	// A sibling failure cancels the worker, not persistence of its evidence.
 	if err := saveExecution(finalCtx, sb, wtPath, taskName, base, execution, runErr); err != nil {
+		preserveTree = true
 		return output, errors.Join(runErr, fmt.Errorf("save execution evidence, worktree preserved at %s: %w", wtPath, err))
 	}
 	// Publish one report including attempts that ended before the first gate.
 	if _, err := report.Generate(finalCtx, wtPath, taskName, gateCfg, sb); err != nil {
+		preserveTree = true
 		return output, errors.Join(runErr, fmt.Errorf("write DAG report, worktree preserved at %s: %w", wtPath, err))
 	}
-	s.gitMu.Lock()
-	defer s.gitMu.Unlock()
 	if runErr == nil {
 		runErr = ctx.Err()
 	}
 	if runErr != nil {
-		return output, errors.Join(runErr, sb.Cleanup(finalCtx, taskName, false, true))
+		return output, errors.Join(runErr, cleanupWithBackup("worktree cleanup failed"))
 	}
+	s.gitMu.Lock()
+	defer s.gitMu.Unlock()
 	// Never follow an archive or merge failure with a destructive cleanup.
 	if err := sb.CheckBaseBranch(ctx, bp.BaseBranch); err != nil {
+		preserveTree = true
 		return output, err
 	}
 	if err := sb.Cleanup(ctx, taskName, true, false); err != nil {
+		preserveTree = true
 		return output, fmt.Errorf("merge and cleanup %s: %w", node.ID, err)
 	}
+	cleanedUp = true
 
 	return output, nil
+}
+
+// checkProtectedNewTestDeadlock catches the unsolvable configuration where protect_new_files=true
+// blocks new tests inside a node's write_set while empty test runs are also disallowed.
+func checkProtectedNewTestDeadlock(wtPath string, node NodeSpec, cfg *config.Config) error {
+	if cfg == nil || !cfg.Gates.ProtectNewFiles || node.AllowEmpty || node.AllowEmptyTests {
+		return nil
+	}
+	if !isLikelyTestCommand(node.GateCmd) || len(node.WriteSet) == 0 {
+		return nil
+	}
+	compiled := make([]*regexp.Regexp, 0, len(cfg.Gates.ProtectedRegex))
+	for _, raw := range cfg.Gates.ProtectedRegex {
+		if !isTestFilePattern(raw) {
+			continue
+		}
+		re, err := regexp.Compile(raw)
+		if err != nil {
+			return fmt.Errorf("compile protected regex %q: %w", raw, err)
+		}
+		compiled = append(compiled, re)
+	}
+	if len(compiled) == 0 {
+		return nil
+	}
+	hasExistingProtected := false
+	for _, rawPath := range node.WriteSet {
+		norm, err := normalizeWritePath(rawPath)
+		if err != nil {
+			continue
+		}
+		target := filepath.Join(wtPath, filepath.FromSlash(norm))
+		info, statErr := os.Stat(target)
+		if statErr != nil {
+			continue
+		}
+		if !info.IsDir() {
+			for _, re := range compiled {
+				if re.MatchString(norm) {
+					hasExistingProtected = true
+					break
+				}
+			}
+			continue
+		}
+		if err := filepath.Walk(target, func(p string, fi os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if fi.IsDir() || hasExistingProtected {
+				return nil
+			}
+			rel, relErr := filepath.Rel(wtPath, p)
+			if relErr != nil {
+				return relErr
+			}
+			relNorm := filepath.ToSlash(rel)
+			for _, re := range compiled {
+				if re.MatchString(relNorm) {
+					hasExistingProtected = true
+					return filepath.SkipAll
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("scan write_set %s for existing tests: %w", norm, err)
+		}
+	}
+	if !hasExistingProtected {
+		return fmt.Errorf("node %q config conflict: protect_new_files=true with test protected_regex blocks adding tests, while write_set has no existing test files and allow_empty_tests is false", node.ID)
+	}
+	return nil
+}
+
+func isTestFilePattern(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" || strings.HasSuffix(lower, `\.md$`) || strings.HasSuffix(lower, `.md$`) {
+		return false
+	}
+	return strings.Contains(lower, "test") || strings.Contains(lower, "spec")
+}
+
+func isLikelyTestCommand(cmd string) bool {
+	lower := strings.ToLower(cmd)
+	for _, marker := range []string{"test", "pytest", "jest", "vitest", "mocha", "rspec", "phpunit"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func saveExecution(ctx context.Context, sb *sandbox.GitManager, dir, task, base string, execution *state.Execution, runErr error) error {
@@ -435,8 +604,10 @@ func (s *Scheduler) runAgentGateLoop(ctx context.Context, node NodeSpec, workDir
 			return fmt.Errorf("write agent prompt for %s: %w", node.ID, err)
 		}
 		execution.Attempts = attempt
-		finish := runlog.Start(ctx, "agent", "agent", execution.Agent, "attempt", attempt, "timeout", gateRunner.Config.Agents.Timeout())
-		agentOut, err := s.opts.AgentRunner.Execute(ctx, execution.Agent, workDir, promptPath)
+		agentCtx, activity := runlog.WithActivity(ctx)
+		probe := sandbox.AgentProgressProbe(ctx, workDir, activity)
+		finish := runlog.StartWithProbe(agentCtx, "agent", probe, "agent", execution.Agent, "attempt", attempt, "timeout", gateRunner.Config.Agents.Timeout())
+		agentOut, err := s.opts.AgentRunner.Execute(agentCtx, execution.Agent, workDir, promptPath)
 		finish(err)
 		// Retain only the last attempt's diagnostic tail, never a growing transcript.
 		*output = strings.Clone(state.TailLines(agentOut, 30))

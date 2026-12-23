@@ -94,6 +94,10 @@ type VerifyResult struct {
 	ActionableAdvice string             `json:"actionable_advice"`
 }
 
+type protectedOptionsGuard interface {
+	GuardProtectedWithOptions(ctx context.Context, worktreePath string, patterns []string, protectNewFiles bool) ([]string, error)
+}
+
 // GateRunner executes deterministic multi-stage verification with patch-loop rollback.
 type GateRunner struct {
 	WorkDir string
@@ -101,6 +105,8 @@ type GateRunner struct {
 	Sandbox Sandbox
 	// AllowedWriteSet optionally restricts touched files to declared paths (used by DAG nodes).
 	AllowedWriteSet []string
+	// EmptyTestHint overrides the config field name suggested on [empty test run] failures.
+	EmptyTestHint string
 	// DeferReport lets the DAG worker publish a single report after saving its final breaker counters.
 	DeferReport bool
 }
@@ -574,7 +580,15 @@ func (r *GateRunner) prepareSandboxState(ctx context.Context, ev *state.Evidence
 	protected := r.Config.Gates.EffectiveProtectedRegex()
 	if len(protected) > 0 {
 		var err error
-		violated, err = r.Sandbox.GuardProtected(ctx, r.WorkDir, protected)
+		if r.Config.Gates.ProtectNewFiles {
+			if optGuard, ok := r.Sandbox.(protectedOptionsGuard); ok {
+				violated, err = optGuard.GuardProtectedWithOptions(ctx, r.WorkDir, protected, true)
+			} else {
+				violated, err = r.Sandbox.GuardProtected(ctx, r.WorkDir, protected)
+			}
+		} else {
+			violated, err = r.Sandbox.GuardProtected(ctx, r.WorkDir, protected)
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("guard protected files: %w", err)
 		}
@@ -611,7 +625,11 @@ func (r *GateRunner) runStageCommands(ctx context.Context, stageIdx int, stageCf
 				combined.WriteString("\n[stage error] " + runErr.Error() + "\n")
 			} else if !stageCfg.AllowEmpty && isEmptyTestRun(out) {
 				passed = false
-				combined.WriteString("\n[empty test run] stage executed 0 tests (add tests or set allow_empty: true)\n")
+				hint := strings.TrimSpace(r.EmptyTestHint)
+				if hint == "" {
+					hint = "allow_empty: true"
+				}
+				combined.WriteString("\n[empty test run] stage executed 0 tests (add tests or set " + hint + ")\n")
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -50,6 +51,16 @@ var doctorCmd = &cobra.Command{
 				fmt.Printf("[FAIL] stage commands: %s\n", rep.TestCmdError)
 			} else if rep.TestCmdExecutable {
 				fmt.Printf("[PASS] stage executables found: %s\n", rep.TestCmdBinary)
+			}
+
+			if rep.AgentError != "" {
+				if len(rep.AgentAlternatives) > 0 {
+					fmt.Printf("[WARN] agent %q not executable (%s); installed alternatives: %s\n", rep.AgentDefault, rep.AgentError, strings.Join(rep.AgentAlternatives, ", "))
+				} else {
+					fmt.Printf("[WARN] agent %q not executable (%s)\n", rep.AgentDefault, rep.AgentError)
+				}
+			} else if rep.AgentExecutable {
+				fmt.Printf("[PASS] agent executable found: %s (%s)\n", rep.AgentDefault, rep.AgentBinary)
 			}
 		}
 

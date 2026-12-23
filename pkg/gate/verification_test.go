@@ -95,6 +95,24 @@ func TestDoctorUsesConfiguredStages(t *testing.T) {
 	require.Contains(t, rep.TestCmdError, "second")
 }
 
+func TestDoctorReportsMissingDefaultAgentAsWarning(t *testing.T) {
+	t.Parallel()
+	repo, cfg := verificationRepo(t)
+	cfg.Gates.Stages = []config.StageConfig{{Name: "unit", Cmd: "git --version"}}
+	cfg.Agents.Default = "missing-cli-agent"
+	cfg.Agents.Commands["missing-cli-agent"] = []string{"definitely-missing-looper-cli"}
+	cfg.Agents.Commands["present-cli"] = []string{"git"}
+	saveVerificationConfig(t, repo, cfg)
+
+	rep := RunDoctor(t.Context(), repo)
+	require.True(t, rep.Healthy(), "missing default CLI must warn without breaking doctor Healthy()")
+	require.Equal(t, "missing-cli-agent", rep.AgentDefault)
+	require.Equal(t, "definitely-missing-looper-cli", rep.AgentBinary)
+	require.False(t, rep.AgentExecutable)
+	require.NotEmpty(t, rep.AgentError)
+	require.Contains(t, rep.AgentAlternatives, "present-cli")
+}
+
 func TestCleanupDoesNotMergeDirtyWorktreeOrLoseEvidence(t *testing.T) {
 	t.Parallel()
 	repo, _ := verificationRepo(t)

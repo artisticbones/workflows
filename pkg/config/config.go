@@ -55,12 +55,13 @@ type StageConfig struct {
 
 // GatesConfig configures deterministic verification stages, pre-loop required docs, and protected file patterns.
 type GatesConfig struct {
-	TimeoutSec     int           `yaml:"timeout_sec"`
-	LintCmd        string        `yaml:"lint_cmd"`
-	TestCmd        string        `yaml:"test_cmd,omitempty"`
-	Stages         []StageConfig `yaml:"stages,omitempty"`
-	ProtectedRegex []string      `yaml:"protected_regex"`
-	RequiredDocs   []string      `yaml:"required_docs,omitempty"`
+	TimeoutSec      int           `yaml:"timeout_sec"`
+	LintCmd         string        `yaml:"lint_cmd"`
+	TestCmd         string        `yaml:"test_cmd,omitempty"`
+	Stages          []StageConfig `yaml:"stages,omitempty"`
+	ProtectedRegex  []string      `yaml:"protected_regex"`
+	ProtectNewFiles bool          `yaml:"protect_new_files,omitempty"`
+	RequiredDocs    []string      `yaml:"required_docs,omitempty"`
 }
 
 // ValidateRequiredDocs verifies that every configured pre-loop document exists and is non-empty.
@@ -185,6 +186,24 @@ type AgentsConfig struct {
 	Commands                      map[string][]string `yaml:"commands"`
 	AuditCommands                 map[string][]string `yaml:"audit_commands,omitempty"`
 	CodexDangerouslyBypassSandbox bool                `yaml:"codex_dangerously_bypass_sandbox,omitempty"`
+}
+
+var agentAliases = map[string]string{
+	"antigravity": "agy",
+}
+
+// ResolveAgentCommand resolves an agent name (applying built-in aliases) against the given command table.
+// It returns the canonical agent name, the command template, and whether a non-empty entry was found.
+func ResolveAgentCommand(commands map[string][]string, agentName string) (string, []string, bool) {
+	if tpl, ok := commands[agentName]; ok && len(tpl) > 0 {
+		return agentName, tpl, true
+	}
+	if canonical, hasAlias := agentAliases[strings.ToLower(strings.TrimSpace(agentName))]; hasAlias {
+		if tpl, ok := commands[canonical]; ok && len(tpl) > 0 {
+			return canonical, tpl, true
+		}
+	}
+	return agentName, nil, false
 }
 
 // Timeout returns the configured agent execution timeout duration, defaulting to 600s (10 minutes).

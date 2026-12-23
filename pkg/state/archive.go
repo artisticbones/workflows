@@ -12,7 +12,7 @@ import (
 
 func archiveFile(name string) bool {
 	switch name {
-	case "evidence.json", "REPORT.md", "report.json", "protected_hashes.json", "ast_signatures.json", "trajectory.jsonl":
+	case "evidence.json", "REPORT.md", "report.json", "protected_hashes.json", "ast_signatures.json", "trajectory.jsonl", "changes.patch":
 		return true
 	}
 	return strings.HasPrefix(name, "prompt_") && strings.HasSuffix(name, ".md")
