@@ -34,7 +34,7 @@ func StartTask(ctx context.Context, rootDir, taskName string) (string, error) {
 	cleanupOnErr := func(cause error) (string, error) {
 		return "", errors.Join(cause, sb.Cleanup(context.WithoutCancel(ctx), taskName, false, true))
 	}
-	synced, err := syncCustomRequiredDocs(rootDir, wtPath, cfg.Gates.RequiredDocs)
+	synced, err := SyncRequiredDocs(rootDir, wtPath, cfg.Gates.RequiredDocs)
 	if err != nil {
 		return cleanupOnErr(err)
 	}
@@ -97,7 +97,9 @@ func CleanupTask(ctx context.Context, rootDir, taskName string, merge, force boo
 	return sandbox.NewGitManager(rootDir).Cleanup(ctx, taskName, merge, force)
 }
 
-func syncCustomRequiredDocs(rootDir, wtPath string, docs []string) (bool, error) {
+// SyncRequiredDocs copies relative required_docs located outside .loop/ into wtPath.
+// It returns true if at least one file was created or updated.
+func SyncRequiredDocs(rootDir, wtPath string, docs []string) (bool, error) {
 	synced := false
 	loopPrefix := config.LoopDirName + "/"
 	for _, rel := range docs {

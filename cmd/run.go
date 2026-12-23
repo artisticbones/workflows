@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -14,7 +13,6 @@ import (
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/dag"
 	"github.com/artisticbones/workflows/pkg/gate"
-	"github.com/artisticbones/workflows/pkg/loop"
 )
 
 var (
@@ -37,54 +35,16 @@ var runCmd = &cobra.Command{
 			if len(args) > 0 {
 				return fmt.Errorf("cannot pass positional <task> together with --blueprint")
 			}
-			if !filepath.IsAbs(bpPath) {
-				if cmd.Flags().Changed("dir") {
-					candidate := filepath.Join(rootDir, bpPath)
-					if _, statErr := os.Stat(candidate); statErr == nil || os.IsNotExist(statErr) {
-						if statErr == nil {
-							bpPath = candidate
-						} else if _, cwdErr := os.Stat(bpPath); os.IsNotExist(cwdErr) {
-							bpPath = candidate
-						}
-					}
-				} else if _, statErr := os.Stat(bpPath); os.IsNotExist(statErr) {
-					bpPath = filepath.Join(rootDir, bpPath)
-				}
-			}
-			bp, err := dag.LoadBlueprint(bpPath)
-			if err != nil {
-				return err
-			}
-			cfg, cfgErr := config.LoadOptional(rootDir)
-			if cfgErr != nil {
-				return cfgErr
-			}
-			if cfg == nil {
-				cfg = config.DefaultConfig()
-			}
-			if err := preflightAgentCLI(rootDir, cfg, runAgent); err != nil {
-				return err
-			}
-			opts := dag.Options{
-				RootDir:     rootDir,
-				WorktreeDir: cfg.Sandbox.WorktreeDir,
-				Config:      cfg,
-				AgentName:   runAgent,
-				AgentRunner: adapter.NewRunner(cfg),
-				Logger:      logger,
-			}
+			bpPath = resolveBlueprintPath(cmd, rootDir, bpPath)
+			var failFastPtr *bool
 			if cmd.Flags().Changed("fail-fast") {
 				ff := runFailFast
-				opts.FailFast = &ff
+				failFastPtr = &ff
 			}
-			scheduler := dag.NewScheduler(opts)
-			res, err := scheduler.Run(ctx, bp)
-			if err != nil {
-				return err
-			}
-			fmt.Printf("[looper run] Blueprint %q PASS! Completed %d nodes (max concurrency: %d)\n",
-				bp.Name, len(res.Nodes), res.MaxObservedConcurrency)
-			return nil
+			return runBlueprintFile(ctx, rootDir, bpPath, blueprintRunOptions{
+				AgentName: runAgent,
+				FailFast:  failFastPtr,
+			})
 		}
 
 		if len(args) != 1 {
@@ -98,12 +58,23 @@ var runCmd = &cobra.Command{
 		if err := preflightAgentCLI(rootDir, cfg, runAgent); err != nil {
 			return err
 		}
-		if err := loop.Run(ctx, loop.Options{
-			RootDir:   rootDir,
-			TaskName:  taskName,
-			AgentName: runAgent,
-			Logger:    logger,
-		}); err != nil {
+		if err := cfg.Gates.ValidateRequiredDocs(rootDir); err != nil {
+			return err
+		}
+		bp, err := dag.FromTaskConfig(taskName, cfg)
+		if err != nil {
+			return err
+		}
+		scheduler := dag.NewScheduler(dag.Options{
+			RootDir:     rootDir,
+			WorktreeDir: cfg.Sandbox.WorktreeDir,
+			SingleTask:  true,
+			Config:      cfg,
+			AgentName:   runAgent,
+			AgentRunner: adapter.NewRunner(cfg),
+			Logger:      logger,
+		})
+		if _, err := scheduler.Run(ctx, bp); err != nil {
 			return err
 		}
 		fmt.Printf("[looper run] PASS! Merge with: looper cleanup %s --merge\n", taskName)
@@ -125,7 +96,7 @@ func preflightAgentCLI(rootDir string, cfg *config.Config, agentName string) err
 
 func init() {
 	runCmd.Flags().StringVar(&runAgent, "agent", "", "Agent CLI to invoke (claude, gemini, codex, agy / antigravity)")
-	runCmd.Flags().StringVar(&runBlueprint, "blueprint", "", "Path to BLUEPRINT.yaml for DAG concurrent scheduling")
+	runCmd.Flags().StringVar(&runBlueprint, "blueprint", "", "Path to BLUEPRINT.yaml for DAG concurrent scheduling (prefer: looper blueprint run <path>)")
 	runCmd.Flags().BoolVar(&runFailFast, "fail-fast", true, "Cancel unrelated running DAG nodes when a node fails (set --fail-fast=false to continue independent nodes)")
 	rootCmd.AddCommand(runCmd)
 }
