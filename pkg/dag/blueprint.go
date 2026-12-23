@@ -10,10 +10,18 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/sandbox"
 )
 
-const defaultMaxConcurrency = 4
+const (
+	defaultMaxConcurrency = 4
+
+	// MergePolicyAuto merges passing DAG nodes directly into the current branch and cleans up.
+	MergePolicyAuto = "auto"
+	// MergePolicyManual retains task/integration branches for explicit human review and merge.
+	MergePolicyManual = "manual"
+)
 
 // Blueprint defines a DAG of tasks with dependencies, declared write sets, and gate commands.
 type Blueprint struct {
@@ -22,6 +30,9 @@ type Blueprint struct {
 	BaseBranch     string     `yaml:"base_branch,omitempty"`
 	MaxConcurrency int        `yaml:"max_concurrency,omitempty"`
 	FailFast       *bool      `yaml:"fail_fast,omitempty"`
+	MergePolicy    string     `yaml:"merge_policy,omitempty"`
+	RequiredDocs   []string   `yaml:"required_docs,omitempty"`
+	LintCmd        string     `yaml:"lint_cmd,omitempty"`
 	Nodes          []NodeSpec `yaml:"nodes"`
 }
 
@@ -33,16 +44,87 @@ func (b *Blueprint) EffectiveFailFast() bool {
 	return true
 }
 
+// EffectiveMergePolicy returns MergePolicy when explicitly set, otherwise MergePolicyAuto
+// to keep explicit BLUEPRINT.yaml files backward compatible.
+func (b *Blueprint) EffectiveMergePolicy() string {
+	if b == nil {
+		return MergePolicyAuto
+	}
+	switch strings.ToLower(strings.TrimSpace(b.MergePolicy)) {
+	case MergePolicyManual:
+		return MergePolicyManual
+	default:
+		return MergePolicyAuto
+	}
+}
+
 // NodeSpec describes one vertex in a Blueprint DAG.
 type NodeSpec struct {
-	ID          string   `yaml:"id"`
-	Description string   `yaml:"description,omitempty"`
-	DependsOn   []string `yaml:"depends_on,omitempty"`
-	WriteSet    []string `yaml:"write_set,omitempty"`
-	GateCmd     string   `yaml:"gate_cmd"`
+	ID          string               `yaml:"id"`
+	Description string               `yaml:"description,omitempty"`
+	DependsOn   []string             `yaml:"depends_on,omitempty"`
+	WriteSet    []string             `yaml:"write_set,omitempty"`
+	GateCmd     string               `yaml:"gate_cmd,omitempty"`
+	Stages      []config.StageConfig `yaml:"stages,omitempty"`
 	// AllowEmpty is a legacy alias for AllowEmptyTests; it does not control empty git diffs.
-	AllowEmpty      bool `yaml:"allow_empty,omitempty"`
-	AllowEmptyTests bool `yaml:"allow_empty_tests,omitempty"`
+	AllowEmpty           bool  `yaml:"allow_empty,omitempty"`
+	AllowEmptyTests      bool  `yaml:"allow_empty_tests,omitempty"`
+	StopOnSameError      *bool `yaml:"stop_on_same_error,omitempty"`
+	RollbackOnRegression *bool `yaml:"rollback_on_regression,omitempty"`
+	VerifyFirst          bool  `yaml:"verify_first,omitempty"`
+}
+
+// EffectiveStages returns the node's ordered verification stages, normalizing a single GateCmd
+// into a "dag" stage when Stages is omitted.
+func (n NodeSpec) EffectiveStages() []config.StageConfig {
+	if len(n.Stages) > 0 {
+		out := make([]config.StageConfig, len(n.Stages))
+		copy(out, n.Stages)
+		return out
+	}
+	if strings.TrimSpace(n.GateCmd) != "" {
+		return []config.StageConfig{{
+			Name:       "dag",
+			Cmd:        n.GateCmd,
+			AllowEmpty: n.AllowEmpty || n.AllowEmptyTests,
+		}}
+	}
+	return nil
+}
+
+// FromTaskConfig synthesizes an implicit single-node Blueprint representing a traditional
+// single-task closed loop with manual merge, verify-first execution, and full stage semantics.
+func FromTaskConfig(taskName string, cfg *config.Config) (*Blueprint, error) {
+	if err := sandbox.ValidateTaskName(taskName); err != nil {
+		return nil, fmt.Errorf("invalid task name %q: %w", taskName, err)
+	}
+	if cfg == nil {
+		return nil, fmt.Errorf("config is required")
+	}
+	stages, err := cfg.Gates.ValidatedStages()
+	if err != nil {
+		return nil, err
+	}
+	stopOnSame := cfg.CircuitBreaker.StopOnSameError
+	rollbackReg := cfg.CircuitBreaker.RollbackOnRegression
+	bp := &Blueprint{
+		Version:      "1",
+		Name:         taskName,
+		MergePolicy:  MergePolicyManual,
+		RequiredDocs: append([]string(nil), cfg.Gates.RequiredDocs...),
+		LintCmd:      cfg.Gates.LintCmd,
+		Nodes: []NodeSpec{{
+			ID:                   taskName,
+			Stages:               stages,
+			StopOnSameError:      &stopOnSame,
+			RollbackOnRegression: &rollbackReg,
+			VerifyFirst:          true,
+		}},
+	}
+	if err := bp.ValidateRunnable(); err != nil {
+		return nil, err
+	}
+	return bp, nil
 }
 
 // LoadBlueprint reads, parses, and validates a BLUEPRINT.yaml file from disk.
@@ -74,11 +156,26 @@ func (b *Blueprint) EffectiveMaxConcurrency() int {
 	return defaultMaxConcurrency
 }
 
-// Validate checks node ID uniqueness, task-name safety, dependency references, and write-set path sanity.
+// Validate checks node ID uniqueness, task-name safety, dependency references, merge_policy,
+// stage/gate declarations, required_docs entries, and write-set path sanity.
 // Cycles are checked separately by TopoSort so callers can match ErrCycleDetected explicitly.
 func (b *Blueprint) Validate() error {
 	if b == nil {
 		return fmt.Errorf("blueprint is nil")
+	}
+	if mp := strings.ToLower(strings.TrimSpace(b.MergePolicy)); mp != "" && mp != MergePolicyAuto && mp != MergePolicyManual {
+		return fmt.Errorf("invalid merge_policy %q: expected %q or %q", b.MergePolicy, MergePolicyAuto, MergePolicyManual)
+	}
+	for i, doc := range b.RequiredDocs {
+		trimmed := strings.TrimSpace(doc)
+		if trimmed == "" {
+			return fmt.Errorf("required_docs[%d]: path must not be empty", i)
+		}
+		if !filepath.IsAbs(trimmed) {
+			if _, err := normalizeWritePath(trimmed); err != nil {
+				return fmt.Errorf("required_docs[%d] %q: %w", i, doc, err)
+			}
+		}
 	}
 	if len(b.Nodes) == 0 {
 		return fmt.Errorf("blueprint must define at least one node")
@@ -104,6 +201,21 @@ func (b *Blueprint) Validate() error {
 		}
 		seen[id] = struct{}{}
 
+		if len(n.Stages) > 0 && strings.TrimSpace(n.GateCmd) != "" {
+			return fmt.Errorf("node %q: specify either gate_cmd or stages, not both", id)
+		}
+		if len(n.Stages) > 0 {
+			stageNames := make(map[string]bool, len(n.Stages))
+			for j, sc := range n.Stages {
+				name := strings.TrimSpace(sc.Name)
+				cmd := strings.TrimSpace(sc.Cmd)
+				if name == "" || cmd == "" || stageNames[name] {
+					return fmt.Errorf("node %q stages[%d] (%q): unique name and non-empty cmd required", id, j, sc.Name)
+				}
+				stageNames[name] = true
+			}
+		}
+
 		for _, wp := range n.WriteSet {
 			if _, err := normalizeWritePath(wp); err != nil {
 				return fmt.Errorf("node %q write_set entry %q: %w", id, wp, err)
@@ -116,6 +228,29 @@ func (b *Blueprint) Validate() error {
 			if _, ok := seen[dep]; !ok {
 				return fmt.Errorf("node %q depends_on unknown node %q", n.ID, dep)
 			}
+		}
+	}
+	return nil
+}
+
+// ValidateRunnable performs Validate plus checks required for real worktree execution:
+// every node must declare either gate_cmd or stages, and manual multi-node blueprints
+// require a valid blueprint name for their integration branch.
+func (b *Blueprint) ValidateRunnable() error {
+	if err := b.Validate(); err != nil {
+		return err
+	}
+	for _, n := range b.Nodes {
+		if len(n.EffectiveStages()) == 0 {
+			return fmt.Errorf("node %q: gate_cmd or stages is required", n.ID)
+		}
+	}
+	if b.EffectiveMergePolicy() == MergePolicyManual {
+		if strings.TrimSpace(b.Name) == "" {
+			return fmt.Errorf("blueprint name is required when merge_policy is %q", MergePolicyManual)
+		}
+		if err := sandbox.ValidateTaskName(b.Name); err != nil {
+			return fmt.Errorf("blueprint name %q: %w", b.Name, err)
 		}
 	}
 	return nil

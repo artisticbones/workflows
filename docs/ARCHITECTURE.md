@@ -25,18 +25,18 @@ flowchart TD
 
     CLI --> Config["pkg/config<br/>配置、语言预设、会话指令"]
     CLI --> Audit["pkg/audit<br/>只读语义对冲审查"]
-    CLI --> Loop["pkg/loop<br/>无人值守外循环编排"]
+    CLI --> DAG["pkg/dag<br/>统一 Blueprint 执行引擎<br/>（含单任务隐式转换）"]
     CLI --> Gate["pkg/gate<br/>多阶段门禁、诊断、进程树控制"]
-    CLI --> Sandbox["pkg/sandbox<br/>Worktree 隔离、防作弊、历史溯源"]
+    CLI --> Sandbox["pkg/sandbox<br/>Worktree 隔离、集成分支、防作弊、历史溯源"]
 
     MCP --> Gate
     MCP --> Sandbox
     MCP --> Config
 
-    Loop --> Sandbox
-    Loop --> Gate
-    Loop --> Adapter["pkg/adapter<br/>无头 Agent CLI 适配器"]
-    Loop --> State["pkg/state<br/>evidence.json 持久化"]
+    DAG --> Sandbox
+    DAG --> Gate
+    DAG --> Adapter["pkg/adapter<br/>无头 Agent CLI 适配器"]
+    DAG --> State["pkg/state<br/>evidence.json / run.json 持久化"]
 
     Audit --> Config
     Audit --> Adapter
@@ -67,7 +67,8 @@ flowchart TD
 | `cmd/start.go` | `looper start` | 在 `.loop/worktrees/<task>` 创建隔离 Worktree 与 `loop/<task>` 分支 |
 | `cmd/verify.go` | `looper verify` | 推进多阶段验证门禁并输出结构化 `VerifyResult` |
 | `cmd/report.go` | `looper report` | 按需生成确定性无建议交付报告 `REPORT.md` |
-| `cmd/run.go` | `looper run` | 无人值守外循环编排（Worktree + 门禁 + 外部 Agent CLI） |
+| `cmd/run.go` | `looper run` | 将单任务转为隐式单节点 Blueprint 执行，或作为 `--blueprint` 兼容别名委托给 `blueprint run` |
+| `cmd/blueprint.go` | `looper blueprint` | Blueprint 全生命周期命令组（`init` / `validate` / `plan` / `run` / `status` / `resume` / `cleanup`） |
 | `cmd/cleanup.go` | `looper cleanup` | 可选合并 `loop/<task>` 并清理 Worktree 与分支 |
 | `cmd/mcp.go` | `looper mcp` | 启动 stdio MCP Server |
 
@@ -129,12 +130,13 @@ flowchart TD
   - 修复与审查共用 `agents.timeout_sec`（每次调用默认 600 秒），各条门禁命令使用 `gates.timeout_sec`（默认 120 秒）。
   - 提供 `Execute`（读取 `agents.commands`）与 `ExecuteAudit`（读取 `agents.audit_commands`）两个显式入口，缺失配置时精确提示对应配置键。
 
-#### 7. `pkg/loop` — 无人值守外循环引擎
-- **文件**：`pkg/loop/engine.go`
+#### 7. `pkg/dag` — 统一 Blueprint 执行引擎（取代原 `pkg/loop`）
+- **文件**：`pkg/dag/blueprint.go`、`pkg/dag/templates.go`、`pkg/dag/state.go`、`pkg/dag/executor.go`、`pkg/dag/scheduler.go`
 - **核心职责**：
-  - 串联 `gate.StartTask`（已有 worktree 时复用） → `gate.Verify` → 生成本轮独立提示词 `prompt_<round>.md`（注入 `SessionGuidelines`、用户 `AGENTS.md`、错误尾行与受保护告警）→ `adapter.Execute`（使用独立超时 `agents.timeout_sec`）→ 直到 `PASS` 或 `STOP_*` 退出。
-  - 当 Agent 超时或执行出错时，立即暂停外循环、保留 worktree 现场并在 `evidence.json` 记录 `pending_resume`；再次执行 `looper run <task>` 时跳过前置 `Verify`，直接续跑未完成轮次，避免误算失败轮次或误触发熔断回滚。
-  - 全程使用 `github.com/go-kit/log` 输出结构化日志。
+  - 统一承载单任务隐式蓝图（`FromTaskConfig`：`merge_policy=manual`、`verify_first=true`、原始任务名）与多节点并发蓝图。
+  - 支持节点内 `stages` 与单命令 `gate_cmd`、`merge_policy`（`auto` 兼容直接合入 / `manual` 经 `loop/<name>` 集成分支人工合入）、蓝图级可选 `required_docs` / `lint_cmd`、节点级 `stop_on_same_error` / `rollback_on_regression` 开关。
+  - 通用化 `pending_resume` 中断续跑与 `AGENTS.md` / `SessionGuidelines` 注入，提供 `Plan` 并发波次预览与内置模板（`single-stage` / `multi-stage` / `parallel-modules` / `refactor-fuzz`）。
+  - 蓝图运行态原子持久化于 `.loop/state/blueprints/<name>/run.json`（支持自定义 `--state-dir`）。
 
 #### 8. `pkg/audit` — 只读语义对冲审查
 - **文件**：

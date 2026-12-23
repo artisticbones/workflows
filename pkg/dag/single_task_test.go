@@ -1,4 +1,4 @@
-package loop
+package dag
 
 import (
 	"context"
@@ -6,22 +6,25 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/artisticbones/workflows/pkg/adapter"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/gate"
 	"github.com/artisticbones/workflows/pkg/sandbox"
 	"github.com/artisticbones/workflows/pkg/state"
 )
 
-func initTestGitRepo(t *testing.T) (string, func(args ...string)) {
+func initSingleTaskRepo(t *testing.T) (string, func(args ...string)) {
 	t.Helper()
 
 	parent := t.TempDir()
 	t.Cleanup(func() {
+		// Best-effort chmod so t.TempDir cleanup can remove read-only git objects on Windows.
 		_ = filepath.Walk(parent, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return nil
@@ -51,19 +54,43 @@ func initTestGitRepo(t *testing.T) (string, func(args ...string)) {
 	return repo, gitRun
 }
 
-func seedRequiredDocs(t *testing.T, repo string) {
+func seedSingleTaskDocs(t *testing.T, repo string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(filepath.Join(repo, ".loop", "DESIGN.md"), []byte("# Design\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(repo, ".loop", "TEST_PLAN.md"), []byte("# Test Plan\n"), 0o644))
 }
 
-func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
+func runSingleTaskViaScheduler(ctx context.Context, rootDir, taskName, agentName string, agentRunner AgentExecutor) error {
+	cfg, err := config.Load(rootDir)
+	if err != nil {
+		return err
+	}
+	bp, err := FromTaskConfig(taskName, cfg)
+	if err != nil {
+		return err
+	}
+	if agentRunner == nil {
+		agentRunner = adapter.NewRunner(cfg)
+	}
+	sched := NewScheduler(Options{
+		RootDir:     rootDir,
+		WorktreeDir: cfg.Sandbox.WorktreeDir,
+		SingleTask:  true,
+		Config:      cfg,
+		AgentName:   agentName,
+		AgentRunner: agentRunner,
+	})
+	_, err = sched.Run(ctx, bp)
+	return err
+}
+
+func TestSingleTask_PassesOnGreenGateInWorktree(t *testing.T) {
 	t.Parallel()
 
-	repo, gitRun := initTestGitRepo(t)
+	repo, gitRun := initSingleTaskRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
-	seedRequiredDocs(t, repo)
+	seedSingleTaskDocs(t, repo)
 
 	cfg := config.DefaultConfig()
 	cfg.Sandbox.WorktreeDir = "local tasks"
@@ -77,15 +104,10 @@ func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 	raw, err := yaml.Marshal(cfg)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
-
 	gitRun("add", "-A")
 	gitRun("commit", "-m", "init")
 
-	err = Run(context.Background(), Options{
-		RootDir:  repo,
-		TaskName: "green-task",
-	})
-	require.NoError(t, err)
+	require.NoError(t, runSingleTaskViaScheduler(context.Background(), repo, "green-task", "", nil))
 
 	dir := filepath.Join(repo, "local tasks", "green-task")
 	require.FileExists(t, state.ReportPath(dir, "green-task"))
@@ -101,12 +123,12 @@ func TestRun_PassesOnGreenGateInWorktree(t *testing.T) {
 	require.Equal(t, filepath.Join(archive, "REPORT.md"), rep.ReportFile)
 }
 
-func TestRunArchivesSeparatePromptsAcrossStages(t *testing.T) {
+func TestSingleTask_ArchivesSeparatePromptsAcrossStages(t *testing.T) {
 	t.Parallel()
-	repo, git := initTestGitRepo(t)
+	repo, git := initSingleTaskRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
-	seedRequiredDocs(t, repo)
+	seedSingleTaskDocs(t, repo)
 	cfg := config.DefaultConfig()
 	cfg.Gates.LintCmd = ""
 	forStage := func(name string) config.StageConfig {
@@ -123,10 +145,11 @@ func TestRunArchivesSeparatePromptsAcrossStages(t *testing.T) {
 	}
 	raw, err := yaml.Marshal(cfg)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0644))
+	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
 	git("add", "-A")
 	git("commit", "-m", "init")
-	require.NoError(t, Run(t.Context(), Options{RootDir: repo, TaskName: "multi", AgentName: "fake"}))
+
+	require.NoError(t, runSingleTaskViaScheduler(t.Context(), repo, "multi", "fake", nil))
 	require.NoError(t, gate.CleanupTask(t.Context(), repo, "multi", true, false))
 	dir, err := state.LatestArchive(repo, "multi")
 	require.NoError(t, err)
@@ -137,15 +160,14 @@ func TestRunArchivesSeparatePromptsAcrossStages(t *testing.T) {
 	}
 }
 
-func TestRun_MarksRolledBackOnRegression(t *testing.T) {
+func TestSingleTask_MarksRolledBackOnRegression(t *testing.T) {
 	t.Parallel()
 
-	repo, gitRun := initTestGitRepo(t)
+	repo, gitRun := initSingleTaskRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
-	seedRequiredDocs(t, repo)
+	seedSingleTaskDocs(t, repo)
 
-	// Script increases failure count on round 2 when marker.txt exists, triggering regression rollback.
 	cfg := config.DefaultConfig()
 	cfg.Gates.LintCmd = ""
 	cfg.Gates.Stages = nil
@@ -162,15 +184,10 @@ func TestRun_MarksRolledBackOnRegression(t *testing.T) {
 	raw, err := yaml.Marshal(cfg)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
-
 	gitRun("add", "-A")
 	gitRun("commit", "-m", "init")
 
-	err = Run(context.Background(), Options{
-		RootDir:   repo,
-		TaskName:  "regress-task",
-		AgentName: "claude",
-	})
+	err = runSingleTaskViaScheduler(context.Background(), repo, "regress-task", "claude", nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "STOP_CIRCUIT_BREAKER")
 
@@ -186,31 +203,28 @@ func TestRun_MarksRolledBackOnRegression(t *testing.T) {
 	require.NoError(t, sb.Cleanup(context.Background(), "regress-task", false, true))
 }
 
-func TestRun_BlocksWhenRequiredDocsMissing(t *testing.T) {
+func TestSingleTask_BlocksWhenRequiredDocsMissing(t *testing.T) {
 	t.Parallel()
 
-	repo, gitRun := initTestGitRepo(t)
+	repo, gitRun := initSingleTaskRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
 	gitRun("add", "-A")
 	gitRun("commit", "-m", "init without design and test plan")
 
-	err = Run(context.Background(), Options{
-		RootDir:  repo,
-		TaskName: "blocked-task",
-	})
+	err = runSingleTaskViaScheduler(context.Background(), repo, "blocked-task", "", nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), ".loop/DESIGN.md (missing)")
 	require.Contains(t, err.Error(), ".loop/TEST_PLAN.md (missing)")
 }
 
-func TestRun_PausesOnAgentTimeoutAndResumesWithoutBurningRound(t *testing.T) {
+func TestSingleTask_PausesOnAgentTimeoutAndResumesWithoutBurningRound(t *testing.T) {
 	t.Parallel()
 
-	repo, gitRun := initTestGitRepo(t)
+	repo, gitRun := initSingleTaskRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
-	seedRequiredDocs(t, repo)
+	seedSingleTaskDocs(t, repo)
 
 	cfg := config.DefaultConfig()
 	cfg.Gates.LintCmd = ""
@@ -230,20 +244,14 @@ func TestRun_PausesOnAgentTimeoutAndResumesWithoutBurningRound(t *testing.T) {
 	raw, err := yaml.Marshal(cfg)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
-
 	gitRun("add", "-A")
 	gitRun("commit", "-m", "init")
 
-	// First run: round 1 verify fails, slow agent times out -> must pause immediately, preserve partial.txt, and NOT run round 2 verify.
-	err = Run(context.Background(), Options{
-		RootDir:   repo,
-		TaskName:  "timeout-resume-task",
-		AgentName: "slow",
-	})
+	err = runSingleTaskViaScheduler(context.Background(), repo, "timeout-resume-task", "slow", nil)
 	require.Error(t, err)
+	require.ErrorIs(t, err, ErrAgentPaused)
 	require.Contains(t, err.Error(), "paused:")
 	require.Contains(t, err.Error(), "timed out")
-	require.Contains(t, err.Error(), filepath.Join("worktrees", "timeout-resume-task"))
 
 	sb := sandbox.NewGitManager(repo)
 	wtPath := sb.WorktreePath("timeout-resume-task")
@@ -256,18 +264,12 @@ func TestRun_PausesOnAgentTimeoutAndResumesWithoutBurningRound(t *testing.T) {
 	require.Equal(t, "unit", ev.PendingResume.Stage)
 	require.Equal(t, 1, ev.PendingResume.Round)
 
-	// Resume with fast agent: skips verify on entry, finishes fix, clears PendingResume, then verifies PASS on round 2.
 	cfg.Agents.TimeoutSec = 10
 	raw, err = yaml.Marshal(cfg)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
 
-	err = Run(context.Background(), Options{
-		RootDir:   repo,
-		TaskName:  "timeout-resume-task",
-		AgentName: "fast",
-	})
-	require.NoError(t, err)
+	require.NoError(t, runSingleTaskViaScheduler(context.Background(), repo, "timeout-resume-task", "fast", nil))
 
 	evAfter, err := state.Load(wtPath, "timeout-resume-task")
 	require.NoError(t, err)
@@ -277,13 +279,13 @@ func TestRun_PausesOnAgentTimeoutAndResumesWithoutBurningRound(t *testing.T) {
 	require.NoError(t, sb.Cleanup(context.Background(), "timeout-resume-task", false, true))
 }
 
-func TestRun_TripsCircuitBreakerOnThreeIdenticalErrorFingerprints(t *testing.T) {
+func TestSingleTask_TripsCircuitBreakerOnThreeIdenticalErrorFingerprints(t *testing.T) {
 	t.Parallel()
 
-	repo, gitRun := initTestGitRepo(t)
+	repo, gitRun := initSingleTaskRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
-	seedRequiredDocs(t, repo)
+	seedSingleTaskDocs(t, repo)
 
 	cfg := config.DefaultConfig()
 	cfg.Gates.LintCmd = ""
@@ -301,17 +303,12 @@ func TestRun_TripsCircuitBreakerOnThreeIdenticalErrorFingerprints(t *testing.T) 
 	raw, err := yaml.Marshal(cfg)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(config.ConfigPath(repo), raw, 0o644))
-
 	gitRun("add", "-A")
 	gitRun("commit", "-m", "init")
 
-	err = Run(context.Background(), Options{
-		RootDir:   repo,
-		TaskName:  "breaker-trip-task",
-		AgentName: "claude",
-	})
+	err = runSingleTaskViaScheduler(context.Background(), repo, "breaker-trip-task", "claude", nil)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), BreakerStatusTripped)
+	require.Contains(t, err.Error(), gate.BreakerStatusTripped)
 
 	sb := sandbox.NewGitManager(repo)
 	wtPath := sb.WorktreePath("breaker-trip-task")
@@ -320,30 +317,35 @@ func TestRun_TripsCircuitBreakerOnThreeIdenticalErrorFingerprints(t *testing.T) 
 	require.Equal(t, "unit", ev.CurrentPhase)
 	require.NotNil(t, ev.BreakerState)
 	require.True(t, ev.BreakerState.Tripped)
-	require.Equal(t, BreakerStatusTripped, ev.BreakerState.Status)
+	require.Equal(t, gate.BreakerStatusTripped, ev.BreakerState.Status)
 	require.Equal(t, 3, ev.BreakerState.ConsecutiveSameError)
 	require.NoError(t, sb.Cleanup(context.Background(), "breaker-trip-task", false, true))
 }
 
-type stubLoopAgent struct {
-	calls int
+type stubSingleTaskAgent struct {
+	calls      int
+	lastPrompt string
 }
 
-func (s *stubLoopAgent) Execute(_ context.Context, _, workDir, _ string) (string, error) {
+func (s *stubSingleTaskAgent) Execute(_ context.Context, _, workDir, promptFile string) (string, error) {
 	s.calls++
+	if raw, err := os.ReadFile(promptFile); err == nil {
+		s.lastPrompt = string(raw)
+	}
 	if err := os.WriteFile(filepath.Join(workDir, "fixed.txt"), []byte("ok\n"), 0o644); err != nil {
 		return "", err
 	}
 	return "fixed", nil
 }
 
-func TestRun_UsesInjectedAgentExecutor(t *testing.T) {
+func TestSingleTask_UsesInjectedAgentAndInjectsAgentsMD(t *testing.T) {
 	t.Parallel()
 
-	repo, gitRun := initTestGitRepo(t)
+	repo, gitRun := initSingleTaskRepo(t)
 	_, err := config.InitWithOptions(repo, config.InitOptions{Lang: "go"})
 	require.NoError(t, err)
-	seedRequiredDocs(t, repo)
+	seedSingleTaskDocs(t, repo)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, config.LoopDirName, "AGENTS.md"), []byte("CUSTOM_AGENT_RULE_MARKER\n"), 0o644))
 
 	cfg := config.DefaultConfig()
 	cfg.Gates.LintCmd = ""
@@ -359,14 +361,90 @@ func TestRun_UsesInjectedAgentExecutor(t *testing.T) {
 	gitRun("add", "-A")
 	gitRun("commit", "-m", "init")
 
-	agent := &stubLoopAgent{}
-	err = Run(context.Background(), Options{
+	agent := &stubSingleTaskAgent{}
+	require.NoError(t, runSingleTaskViaScheduler(context.Background(), repo, "injected-agent", "stub", agent))
+	require.Equal(t, 1, agent.calls)
+	require.Contains(t, agent.lastPrompt, "CUSTOM_AGENT_RULE_MARKER")
+	require.NoError(t, gate.CleanupTask(t.Context(), repo, "injected-agent", false, true))
+}
+
+type recordingPromptAgent struct {
+	mu         sync.Mutex
+	calls      int
+	lastPrompt string
+}
+
+func (s *recordingPromptAgent) Execute(_ context.Context, _, _, promptFile string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if raw, err := os.ReadFile(promptFile); err == nil {
+		s.lastPrompt = string(raw)
+	}
+	return "ok", nil
+}
+
+func TestBlueprint_ManualMergePolicyUsesIntegrationBranch(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initSingleTaskRepo(t)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# manual\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("MANUAL_BP_AGENT_RULE\n"), 0o644))
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	var gateA, gateB string
+	if runtime.GOOS == "windows" {
+		gateA = "mkdir pkg\\a && echo a > pkg\\a\\a.txt"
+		gateB = "mkdir pkg\\b && echo b > pkg\\b\\b.txt"
+	} else {
+		gateA = "mkdir -p pkg/a && echo a > pkg/a/a.txt"
+		gateB = "mkdir -p pkg/b && echo b > pkg/b/b.txt"
+	}
+
+	bp := &Blueprint{
+		Version:        "1",
+		Name:           "manual-bp",
+		MaxConcurrency: 2,
+		MergePolicy:    MergePolicyManual,
+		Nodes: []NodeSpec{
+			{ID: "N1_A", WriteSet: []string{"pkg/a/"}, GateCmd: gateA, AllowEmptyTests: true},
+			{ID: "N2_B", WriteSet: []string{"pkg/b/"}, GateCmd: gateB, AllowEmptyTests: true},
+		},
+	}
+
+	stateDir := filepath.Join(t.TempDir(), "custom-state")
+	agent := &recordingPromptAgent{}
+	sched := NewScheduler(Options{
 		RootDir:     repo,
-		TaskName:    "injected-agent",
+		StateDir:    stateDir,
+		Config:      config.DefaultConfig(),
 		AgentName:   "stub",
 		AgentRunner: agent,
 	})
+	_, err := sched.Run(context.Background(), bp)
 	require.NoError(t, err)
-	require.Equal(t, 1, agent.calls)
-	require.NoError(t, gate.CleanupTask(t.Context(), repo, "injected-agent", false, true))
+	require.Contains(t, agent.lastPrompt, "MANUAL_BP_AGENT_RULE")
+
+	// Main checkout must NOT have pkg/a or pkg/b yet under manual merge policy.
+	require.NoFileExists(t, filepath.Join(repo, "pkg", "a", "a.txt"))
+	require.NoFileExists(t, filepath.Join(repo, "pkg", "b", "b.txt"))
+
+	// Integration branch must exist and contain both nodes after explicit merge.
+	sb := sandbox.NewGitManager(repo)
+	exists, err := sb.BranchExists(context.Background(), "loop/manual-bp")
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	st, err := LoadRunState(repo, stateDir, "manual-bp")
+	require.NoError(t, err)
+	require.Equal(t, BlueprintStatusPassed, st.Status)
+	require.Equal(t, "loop/manual-bp", st.IntegrationBranch)
+	require.Equal(t, NodeStatusPassed, st.Nodes["N1_A"].Status)
+	require.Equal(t, NodeStatusPassed, st.Nodes["N2_B"].Status)
+
+	require.NoError(t, sb.MergeBranch(context.Background(), "loop/manual-bp", "Merge blueprint manual-bp"))
+	require.FileExists(t, filepath.Join(repo, "pkg", "a", "a.txt"))
+	require.FileExists(t, filepath.Join(repo, "pkg", "b", "b.txt"))
+	require.NoError(t, sb.DeleteBranch(context.Background(), "loop/manual-bp", false))
 }

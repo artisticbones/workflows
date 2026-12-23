@@ -56,6 +56,11 @@ type Options struct {
 	WorktreeDir    string
 	MaxConcurrency int
 	FailFast       *bool
+	MergePolicy    string
+	SingleTask     bool
+	Resume         bool
+	BlueprintPath  string
+	StateDir       string
 	Runner         NodeRunner
 	Config         *config.Config
 	AgentName      string
@@ -65,8 +70,12 @@ type Options struct {
 
 // Scheduler executes Blueprint DAGs respecting topological dependencies and disjoint write sets.
 type Scheduler struct {
-	opts  Options
-	gitMu sync.Mutex
+	opts              Options
+	gitMu             sync.Mutex
+	stateMu           sync.Mutex
+	runState          *BlueprintRunState
+	mergePolicy       string
+	integrationBranch string
 }
 
 // NewScheduler constructs a DAG Scheduler.
@@ -174,13 +183,28 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 	if maxConc <= 0 {
 		maxConc = bp.EffectiveMaxConcurrency()
 	}
-	_ = level.Info(s.opts.Logger).Log("msg", "blueprint started", "blueprint", bp.Name, "nodes", len(bp.Nodes), "max_concurrency", maxConc)
+	mergePolicy := bp.EffectiveMergePolicy()
+	if mp := strings.ToLower(strings.TrimSpace(s.opts.MergePolicy)); mp != "" {
+		if mp != MergePolicyAuto && mp != MergePolicyManual {
+			return nil, fmt.Errorf("invalid merge_policy %q: expected %q or %q", s.opts.MergePolicy, MergePolicyAuto, MergePolicyManual)
+		}
+		mergePolicy = mp
+	}
+	s.mergePolicy = mergePolicy
+	s.integrationBranch = ""
+	s.runState = nil
 
+	_ = level.Info(s.opts.Logger).Log("msg", "blueprint started", "blueprint", bp.Name, "nodes", len(bp.Nodes), "max_concurrency", maxConc, "merge_policy", mergePolicy)
+
+	passedAlready := make(map[string]bool)
 	runner := s.opts.Runner
 	if runner == nil {
-		for _, node := range bp.Nodes {
-			if strings.TrimSpace(node.GateCmd) == "" {
-				return nil, fmt.Errorf("node %q: gate_cmd is required", node.ID)
+		if err := bp.ValidateRunnable(); err != nil {
+			return nil, err
+		}
+		if len(bp.RequiredDocs) > 0 {
+			if err := (config.GatesConfig{RequiredDocs: bp.RequiredDocs}).ValidateRequiredDocs(s.opts.RootDir); err != nil {
+				return nil, err
 			}
 		}
 		sb := sandbox.NewGitManager(s.opts.RootDir)
@@ -188,9 +212,27 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 		if err := sb.CheckBaseBranch(ctx, bp.BaseBranch); err != nil {
 			return nil, err
 		}
+		if mergePolicy == MergePolicyManual && !s.opts.SingleTask {
+			if strings.TrimSpace(bp.Name) == "" {
+				return nil, fmt.Errorf("blueprint name is required when merge_policy is %q", MergePolicyManual)
+			}
+			s.integrationBranch = sandbox.BranchName(bp.Name)
+			if err := sb.EnsureBranch(ctx, s.integrationBranch, "HEAD"); err != nil {
+				return nil, err
+			}
+		}
+		if (!s.opts.SingleTask && strings.TrimSpace(bp.Name) != "") || strings.TrimSpace(s.opts.StateDir) != "" {
+			if err := s.initRunState(bp, mergePolicy, passedAlready); err != nil {
+				return nil, err
+			}
+		}
 		runner = func(ctx context.Context, node NodeSpec) (string, error) {
 			return s.runInWorktree(ctx, node, bp, sb)
 		}
+	}
+
+	if len(passedAlready) > 0 {
+		q.skipCompleted(passedAlready)
 	}
 
 	doneCh := make(chan NodeResult, len(bp.Nodes))
@@ -205,8 +247,14 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 	running := make(map[string]NodeSpec)
 	skipped := make(map[string]bool)
 	results := make([]NodeResult, 0, len(bp.Nodes))
+	for _, id := range orderIDs {
+		if passedAlready[id] {
+			results = append(results, NodeResult{ID: id, Output: "skipped (already passed)"})
+		}
+	}
 	maxObserved := 0
 	var nodeErrs []error
+	hasPaused := false
 
 	for {
 		// Dispatch as many disjoint ready nodes as concurrency allows.
@@ -225,6 +273,10 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 			if len(running) > maxObserved {
 				maxObserved = len(running)
 			}
+			s.updateNodeState(nodeID, func(ns *NodeRunState) {
+				ns.Status = NodeStatusRunning
+				ns.LastError = ""
+			})
 
 			_ = level.Info(s.opts.Logger).Log(
 				"msg", "dispatching dag node",
@@ -245,6 +297,17 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 				Nodes:                  results,
 				MaxObservedConcurrency: maxObserved,
 			}
+			finalStatus := BlueprintStatusPassed
+			if len(nodeErrs) > 0 {
+				if hasPaused {
+					finalStatus = BlueprintStatusPaused
+				} else {
+					finalStatus = BlueprintStatusFailed
+				}
+			} else if ctx.Err() != nil {
+				finalStatus = BlueprintStatusPaused
+			}
+			s.setBlueprintStatus(finalStatus)
 			if len(nodeErrs) > 0 {
 				return res, errors.Join(nodeErrs...)
 			}
@@ -259,11 +322,24 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 		results = append(results, result)
 
 		if result.Err != nil {
+			paused := errors.Is(result.Err, ErrAgentPaused)
+			if paused {
+				hasPaused = true
+			}
+			s.updateNodeState(result.ID, func(ns *NodeRunState) {
+				if paused {
+					ns.Status = NodeStatusPaused
+				} else {
+					ns.Status = NodeStatusFailed
+				}
+				ns.LastError = state.TailLines(result.Err.Error(), 10)
+			})
 			_ = level.Error(s.opts.Logger).Log(
 				"msg", "dag node failed",
 				"node", result.ID,
 				"duration", result.Duration,
 				"canceled", errors.Is(result.Err, context.Canceled),
+				"paused", paused,
 				"err", result.Err.Error(),
 			)
 			nodeErrs = append(nodeErrs, fmt.Errorf("dag node %q failed: %w", result.ID, result.Err))
@@ -273,6 +349,10 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 				}
 			} else {
 				for _, depID := range q.markDependentsSkipped(result.ID, skipped) {
+					s.updateNodeState(depID, func(ns *NodeRunState) {
+						ns.Status = NodeStatusSkipped
+						ns.LastError = fmt.Sprintf("upstream dependency %q failed", result.ID)
+					})
 					results = append(results, NodeResult{
 						ID:  depID,
 						Err: fmt.Errorf("skipped: upstream dependency %q failed", result.ID),
@@ -283,12 +363,142 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 			continue
 		}
 
+		s.updateNodeState(result.ID, func(ns *NodeRunState) {
+			ns.Status = NodeStatusPassed
+			ns.LastError = ""
+		})
 		_ = level.Info(s.opts.Logger).Log(
 			"msg", "dag node completed",
 			"node", result.ID,
 			"duration", result.Duration,
 		)
 		q.complete(result.ID)
+	}
+}
+
+func (q *nodeQueue) skipCompleted(passed map[string]bool) {
+	q.ready = nil
+	for id := range q.inDegree {
+		q.inDegree[id] = 0
+	}
+	for _, n := range q.nodes {
+		if passed[n.ID] {
+			continue
+		}
+		seen := make(map[string]bool, len(n.DependsOn))
+		for _, dep := range n.DependsOn {
+			if seen[dep] || passed[dep] {
+				continue
+			}
+			seen[dep] = true
+			q.inDegree[n.ID]++
+		}
+		if q.inDegree[n.ID] == 0 {
+			q.ready = append(q.ready, n.ID)
+		}
+	}
+	slices.Sort(q.ready)
+}
+
+func taskNameForNode(nodeID string, singleTask bool) string {
+	if singleTask {
+		return nodeID
+	}
+	return "dag-" + nodeID
+}
+
+func (s *Scheduler) recordNodeArchive(nodeID, taskName string) {
+	if arch, archErr := state.LatestArchive(s.opts.RootDir, taskName); archErr == nil && arch != "" {
+		s.updateNodeState(nodeID, func(ns *NodeRunState) {
+			ns.ArchivedDir = arch
+		})
+	} else if archErr != nil {
+		_ = level.Warn(s.opts.Logger).Log("msg", "failed to locate latest node archive", "node", nodeID, "task", taskName, "err", archErr.Error())
+	}
+}
+
+func (s *Scheduler) initRunState(bp *Blueprint, mergePolicy string, passedAlready map[string]bool) error {
+	if _, err := RunStatePath(s.opts.RootDir, s.opts.StateDir, bp.Name); err != nil {
+		return err
+	}
+	var st *BlueprintRunState
+	if s.opts.Resume {
+		loaded, err := LoadRunState(s.opts.RootDir, s.opts.StateDir, bp.Name)
+		if err != nil {
+			return err
+		}
+		if loaded.Status == BlueprintStatusMerged || loaded.Status == BlueprintStatusCleaned {
+			return fmt.Errorf("cannot resume blueprint %q in terminal status %q", bp.Name, loaded.Status)
+		}
+		st = loaded
+		for id, ns := range st.Nodes {
+			if ns != nil && ns.Status == NodeStatusPassed {
+				passedAlready[id] = true
+			}
+		}
+	} else {
+		failFast := bp.EffectiveFailFast()
+		if s.opts.FailFast != nil {
+			failFast = *s.opts.FailFast
+		}
+		st = &BlueprintRunState{
+			Name:              bp.Name,
+			BlueprintPath:     s.opts.BlueprintPath,
+			BaseBranch:        bp.BaseBranch,
+			IntegrationBranch: s.integrationBranch,
+			MergePolicy:       mergePolicy,
+			FailFast:          &failFast,
+			SingleTask:        s.opts.SingleTask,
+			Nodes:             make(map[string]*NodeRunState, len(bp.Nodes)),
+		}
+	}
+	st.Status = BlueprintStatusRunning
+	st.MergePolicy = mergePolicy
+	if s.integrationBranch != "" {
+		st.IntegrationBranch = s.integrationBranch
+	}
+	for _, n := range bp.Nodes {
+		if _, ok := st.Nodes[n.ID]; !ok {
+			taskName := taskNameForNode(n.ID, s.opts.SingleTask)
+			st.Nodes[n.ID] = &NodeRunState{
+				ID:       n.ID,
+				TaskName: taskName,
+				Branch:   sandbox.BranchName(taskName),
+				Status:   NodeStatusPending,
+			}
+		}
+	}
+	s.runState = st
+	return SaveRunState(s.opts.RootDir, s.opts.StateDir, st)
+}
+
+func (s *Scheduler) updateNodeState(nodeID string, fn func(*NodeRunState)) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.runState == nil {
+		return
+	}
+	ns, ok := s.runState.Nodes[nodeID]
+	if !ok {
+		ns = &NodeRunState{ID: nodeID}
+		s.runState.Nodes[nodeID] = ns
+	}
+	fn(ns)
+	ns.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if err := SaveRunState(s.opts.RootDir, s.opts.StateDir, s.runState); err != nil {
+		_ = level.Warn(s.opts.Logger).Log("msg", "failed to persist blueprint node state", "blueprint", s.runState.Name, "node", nodeID, "err", err.Error())
+	}
+}
+
+func (s *Scheduler) setBlueprintStatus(status string) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.runState == nil {
+		return
+	}
+	s.runState.Status = status
+	if err := SaveRunState(s.opts.RootDir, s.opts.StateDir, s.runState); err != nil {
+		_ = level.Warn(s.opts.Logger).Log("msg", "failed to persist blueprint status", "blueprint", s.runState.Name, "status", status, "err", err.Error())
 	}
 }
 
@@ -335,29 +545,79 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 		return "", fmt.Errorf("root dir is required for worktree execution")
 	}
 
-	taskName := "dag-" + node.ID
+	taskName := taskNameForNode(node.ID, s.opts.SingleTask)
 	logger := log.With(s.opts.Logger, "node", node.ID)
 	ctx = runlog.WithLogger(ctx, logger)
 	execution := &state.Execution{
 		Blueprint: bp.Name, WriteSet: node.WriteSet, StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		FailurePhase: "initialization",
 	}
-	_ = level.Info(logger).Log("msg", "creating worktree", "branch", sandbox.BranchName(taskName))
-	s.gitMu.Lock()
-	wtPath, err := sb.CreateDAG(ctx, taskName)
-	s.gitMu.Unlock()
-	if err != nil {
-		return "", fmt.Errorf("create worktree for %s: %w", node.ID, err)
+
+	var (
+		wtPath string
+		reused bool
+		err    error
+	)
+	if s.opts.SingleTask || s.opts.Resume {
+		wtPath, err = sb.FindWorktree(ctx, taskName)
+		if err != nil {
+			return "", fmt.Errorf("find worktree for %s: %w", node.ID, err)
+		}
+		reused = wtPath != ""
+	}
+	if !reused {
+		if s.opts.SingleTask {
+			wtPath, err = gate.StartTask(ctx, s.opts.RootDir, taskName)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			_ = level.Info(logger).Log("msg", "creating worktree", "branch", sandbox.BranchName(taskName))
+			startRef := "HEAD"
+			if s.mergePolicy == MergePolicyManual && s.integrationBranch != "" {
+				startRef = s.integrationBranch
+			}
+			s.gitMu.Lock()
+			wtPath, err = sb.CreateDAGFrom(ctx, taskName, startRef)
+			s.gitMu.Unlock()
+			if err != nil {
+				return "", fmt.Errorf("create worktree for %s: %w", node.ID, err)
+			}
+			if len(bp.RequiredDocs) > 0 {
+				synced, syncErr := gate.SyncRequiredDocs(s.opts.RootDir, wtPath, bp.RequiredDocs)
+				if syncErr != nil {
+					s.gitMu.Lock()
+					cleanupErr := sb.Cleanup(context.WithoutCancel(ctx), taskName, false, true)
+					s.gitMu.Unlock()
+					return "", errors.Join(syncErr, cleanupErr)
+				}
+				if synced {
+					if cpErr := sb.Checkpoint(ctx, wtPath, "loop: sync required docs"); cpErr != nil {
+						s.gitMu.Lock()
+						cleanupErr := sb.Cleanup(context.WithoutCancel(ctx), taskName, false, true)
+						s.gitMu.Unlock()
+						return "", errors.Join(fmt.Errorf("checkpoint synced required docs: %w", cpErr), cleanupErr)
+					}
+				}
+			}
+		}
 	}
 
-	_ = level.Info(logger).Log("msg", "worktree ready", "worktree", wtPath)
-	gateCfg := s.nodeGateConfig(node)
+	_ = level.Info(logger).Log("msg", "worktree ready", "task", taskName, "worktree", wtPath, "reused", reused)
+	s.updateNodeState(node.ID, func(ns *NodeRunState) {
+		ns.TaskName = taskName
+		ns.Branch = sandbox.BranchName(taskName)
+		ns.Worktree = wtPath
+	})
+
+	gateCfg := s.nodeGateConfig(node, bp)
 	if s.opts.AgentRunner != nil {
 		execution.Agent = s.opts.AgentName
 		if execution.Agent == "" {
 			execution.Agent = gateCfg.Agents.Default
 		}
 	}
+	preserveOnAgentErr := s.opts.SingleTask || s.mergePolicy == MergePolicyManual
 	// Capture the checkout before the agent can commit or change anything.
 	finalCtx := context.WithoutCancel(ctx)
 	var (
@@ -365,7 +625,7 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 		output       string
 		runErr       error
 		cleanedUp    bool
-		preserveTree bool
+		preserveTree = s.opts.SingleTask
 	)
 	cleanupWithBackup := func(logMsg string) error {
 		patchPath := filepath.Join(filepath.Dir(state.EvidencePath(wtPath, taskName)), "changes.patch")
@@ -392,26 +652,62 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 	}()
 
 	gateRunner := gate.NewGateRunner(wtPath, gateCfg, sb)
-	gateRunner.AllowedWriteSet = node.WriteSet
-	gateRunner.EmptyTestHint = "allow_empty_tests: true"
-	gateRunner.DeferReport = true
-	base, runErr = gateRunner.InitWorktree(finalCtx, taskName)
-	if runErr == nil {
+	if !s.opts.SingleTask {
+		gateRunner.AllowedWriteSet = node.WriteSet
+		gateRunner.EmptyTestHint = "allow_empty_tests: true"
+		gateRunner.DeferReport = true
+	}
+	if reused {
+		ev, loadErr := state.Load(wtPath, taskName)
+		if loadErr != nil {
+			runErr = loadErr
+		} else {
+			base = ev.BaseCommit
+			if base == "" {
+				base, runErr = sb.HeadCommit(finalCtx, wtPath)
+			}
+		}
+	} else if s.opts.SingleTask {
+		// gate.StartTask already initialized baselines and evidence.json.
+		base, runErr = sb.HeadCommit(finalCtx, wtPath)
+	} else {
+		base, runErr = gateRunner.InitWorktree(finalCtx, taskName)
+	}
+	if runErr == nil && !s.opts.SingleTask {
 		if err := checkProtectedNewTestDeadlock(wtPath, node, gateCfg); err != nil {
 			runErr = err
 		}
 	}
 	if runErr == nil {
-		execution.FailurePhase = "gate"
-		if s.opts.AgentRunner != nil {
-			runErr = s.runAgentGateLoop(ctx, node, wtPath, taskName, gateRunner, &output, execution)
+		resumed, resumeErr := s.resumeInterruptedAgent(ctx, node, wtPath, taskName, gateRunner, &output, execution, preserveOnAgentErr)
+		if resumeErr != nil {
+			runErr = resumeErr
+		} else if node.VerifyFirst {
+			runErr = s.runVerifyFirstLoop(ctx, node, wtPath, taskName, gateRunner, &output, execution, preserveOnAgentErr)
+		} else if s.opts.AgentRunner != nil {
+			runErr = s.runAgentGateLoop(ctx, node, wtPath, taskName, gateRunner, &output, execution, resumed, preserveOnAgentErr)
 		} else {
+			execution.FailurePhase = "gate"
 			runErr = runGateOnce(ctx, node, taskName, gateRunner)
 		}
 	}
 	if runErr == nil {
 		runErr = ctx.Err()
 	}
+	s.updateNodeState(node.ID, func(ns *NodeRunState) {
+		ns.Attempts += execution.Attempts
+	})
+
+	if errors.Is(runErr, ErrAgentPaused) {
+		preserveTree = true
+		return output, runErr
+	}
+	if s.opts.SingleTask {
+		// Preserve single-task worktrees on both PASS (awaiting cleanup --merge) and STOP_* (for inspection).
+		preserveTree = true
+		return output, runErr
+	}
+
 	// A sibling failure cancels the worker, not persistence of its evidence.
 	if err := saveExecution(finalCtx, sb, wtPath, taskName, base, execution, runErr); err != nil {
 		preserveTree = true
@@ -428,8 +724,36 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 	if runErr != nil {
 		return output, errors.Join(runErr, cleanupWithBackup("worktree cleanup failed"))
 	}
+
 	s.gitMu.Lock()
 	defer s.gitMu.Unlock()
+	if s.mergePolicy == MergePolicyManual && s.integrationBranch != "" {
+		ev, loadErr := state.Load(wtPath, taskName)
+		if loadErr != nil {
+			preserveTree = true
+			return output, fmt.Errorf("load verified commit for %s: %w", node.ID, loadErr)
+		}
+		commit := ev.VerifiedCommit
+		if commit == "" {
+			commit, loadErr = sb.HeadCommit(ctx, wtPath)
+			if loadErr != nil {
+				preserveTree = true
+				return output, loadErr
+			}
+		}
+		if err := sb.MergeCommitIntoBranch(ctx, s.integrationBranch, commit, "Merge "+sandbox.BranchName(taskName)); err != nil {
+			preserveTree = true
+			return output, fmt.Errorf("merge %s into %s: %w", node.ID, s.integrationBranch, err)
+		}
+		if err := sb.Cleanup(ctx, taskName, false, true); err != nil {
+			preserveTree = true
+			return output, fmt.Errorf("cleanup %s after integration merge: %w", node.ID, err)
+		}
+		cleanedUp = true
+		s.recordNodeArchive(node.ID, taskName)
+		return output, nil
+	}
+
 	// Never follow an archive or merge failure with a destructive cleanup.
 	if err := sb.CheckBaseBranch(ctx, bp.BaseBranch); err != nil {
 		preserveTree = true
@@ -440,17 +764,29 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 		return output, fmt.Errorf("merge and cleanup %s: %w", node.ID, err)
 	}
 	cleanedUp = true
+	s.recordNodeArchive(node.ID, taskName)
 
 	return output, nil
 }
 
-// checkProtectedNewTestDeadlock catches the unsolvable configuration where protect_new_files=true
+// CheckProtectedNewTestDeadlock catches the unsolvable configuration where protect_new_files=true
 // blocks new tests inside a node's write_set while empty test runs are also disallowed.
+func CheckProtectedNewTestDeadlock(wtPath string, node NodeSpec, cfg *config.Config) error {
+	return checkProtectedNewTestDeadlock(wtPath, node, cfg)
+}
+
 func checkProtectedNewTestDeadlock(wtPath string, node NodeSpec, cfg *config.Config) error {
 	if cfg == nil || !cfg.Gates.ProtectNewFiles || node.AllowEmpty || node.AllowEmptyTests {
 		return nil
 	}
-	if !isLikelyTestCommand(node.GateCmd) || len(node.WriteSet) == 0 {
+	hasTestStage := false
+	for _, sc := range node.EffectiveStages() {
+		if !sc.AllowEmpty && isLikelyTestCommand(sc.Cmd) {
+			hasTestStage = true
+			break
+		}
+	}
+	if !hasTestStage || len(node.WriteSet) == 0 {
 		return nil
 	}
 	compiled := make([]*regexp.Regexp, 0, len(cfg.Gates.ProtectedRegex))
@@ -565,112 +901,129 @@ func saveExecution(ctx context.Context, sb *sandbox.GitManager, dir, task, base 
 	return nil
 }
 
-func (s *Scheduler) nodeGateConfig(node NodeSpec) *config.Config {
+func (s *Scheduler) nodeGateConfig(node NodeSpec, bp *Blueprint) *config.Config {
 	cfg := config.DefaultConfig()
 	if s.opts.Config != nil {
 		copyCfg := *s.opts.Config
 		cfg = &copyCfg
 	}
-	// A DAG node has one explicit gate command. Required project documents are
-	// handled by the normal loop entrypoint and must not block a standalone DAG.
+	// Preserve protected regexes derived from the project's config required_docs
+	// even when the blueprint itself does not enforce their existence.
+	protected := cfg.Gates.EffectiveProtectedRegex()
+	if bp != nil {
+		cfg.Gates.RequiredDocs = append([]string(nil), bp.RequiredDocs...)
+		cfg.Gates.LintCmd = bp.LintCmd
+	} else {
+		cfg.Gates.RequiredDocs = nil
+		cfg.Gates.LintCmd = ""
+	}
+	cfg.Gates.ProtectedRegex = protected
 	cfg.Gates.ProtectedRegex = cfg.Gates.EffectiveProtectedRegex()
-	cfg.Gates.RequiredDocs = nil
-	cfg.Gates.LintCmd = ""
 	cfg.Gates.TestCmd = ""
-	cfg.Gates.Stages = []config.StageConfig{{
-		Name:       "dag",
-		Cmd:        node.GateCmd,
-		AllowEmpty: node.AllowEmpty || node.AllowEmptyTests,
-	}}
-	// Use the standard thresholds without the optional stage rollback rules.
-	cfg.CircuitBreaker.StopOnSameError = false
-	cfg.CircuitBreaker.RollbackOnRegression = false
+	cfg.Gates.Stages = node.EffectiveStages()
+	// Use node-level rollback overrides when specified; explicit DAG nodes default to false.
+	if node.StopOnSameError != nil {
+		cfg.CircuitBreaker.StopOnSameError = *node.StopOnSameError
+	} else {
+		cfg.CircuitBreaker.StopOnSameError = false
+	}
+	if node.RollbackOnRegression != nil {
+		cfg.CircuitBreaker.RollbackOnRegression = *node.RollbackOnRegression
+	} else {
+		cfg.CircuitBreaker.RollbackOnRegression = false
+	}
 	if cfg.CircuitBreaker.MaxRounds <= 0 {
 		cfg.CircuitBreaker.MaxRounds = 5
 	}
 	return cfg
 }
 
-func (s *Scheduler) runAgentGateLoop(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, execution *state.Execution) error {
+func (s *Scheduler) runAgentGateLoop(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, execution *state.Execution, verifyBeforeNextAgent bool, preserveOnAgentErr bool) error {
 	var failure string
+	activeStage := currentStageName(node)
 	for attempt := 1; ; attempt++ {
-		execution.FailurePhase = "agent"
-		promptPath := state.PromptPath(workDir, taskName, attempt)
-		if err := os.MkdirAll(filepath.Dir(promptPath), 0o755); err != nil {
-			return fmt.Errorf("create agent prompt directory for %s: %w", node.ID, err)
+		if !verifyBeforeNextAgent {
+			execution.FailurePhase = "agent"
+			promptPath := state.PromptPath(workDir, taskName, attempt)
+			if err := os.MkdirAll(filepath.Dir(promptPath), 0o755); err != nil {
+				return fmt.Errorf("create agent prompt directory for %s: %w", node.ID, err)
+			}
+			prompt, err := buildNodePromptWithContext(workDir, node, gateRunner.Config, failure, attempt)
+			if err != nil {
+				return err
+			}
+			if err := WriteFileAtomic(promptPath, []byte(prompt), 0o644); err != nil {
+				return fmt.Errorf("write agent prompt for %s: %w", node.ID, err)
+			}
+			execution.Attempts = attempt
+			agentName := resolveAgentName(execution.Agent, gateRunner.Config.Agents.Default)
+			execution.Agent = agentName
+			if err := s.executeAgentOrPause(ctx, node, workDir, taskName, gateRunner, state.ResumeState{
+				Agent:      agentName,
+				Stage:      activeStage,
+				Round:      attempt,
+				PromptFile: promptPath,
+			}, output, preserveOnAgentErr); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
-		prompt := buildNodePrompt(node, failure, attempt)
-		if err := os.WriteFile(promptPath, []byte(prompt), 0o644); err != nil {
-			return fmt.Errorf("write agent prompt for %s: %w", node.ID, err)
-		}
-		execution.Attempts = attempt
-		agentCtx, activity := runlog.WithActivity(ctx)
-		probe := sandbox.AgentProgressProbe(ctx, workDir, activity)
-		finish := runlog.StartWithProbe(agentCtx, "agent", probe, "agent", execution.Agent, "attempt", attempt, "timeout", gateRunner.Config.Agents.Timeout())
-		agentOut, err := s.opts.AgentRunner.Execute(agentCtx, execution.Agent, workDir, promptPath)
-		finish(err)
-		// Retain only the last attempt's diagnostic tail, never a growing transcript.
-		*output = strings.Clone(state.TailLines(agentOut, 30))
-		if err != nil {
-			return fmt.Errorf("agent failed for %s: %w", node.ID, err)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		verifyBeforeNextAgent = false
 
-		execution.FailurePhase = "gate"
+		// Advance through consecutive passing/rolled-back stages before asking the agent again.
+		for {
+			execution.FailurePhase = "gate"
+			res, err := gateRunner.Verify(ctx, taskName)
+			if err != nil {
+				return fmt.Errorf("gate verification for %s: %w", node.ID, err)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			switch res.Decision {
+			case gate.DecisionPass:
+				return nil
+			case gate.DecisionStagePassed, gate.DecisionStageRolledBack:
+				if res.NextStage != "" {
+					activeStage = res.NextStage
+				}
+				continue
+			case gate.DecisionStopCircuitBreaker:
+				return fmt.Errorf("node %s circuit breaker tripped: %s", node.ID, res.BreakerState.Reason)
+			case gate.DecisionRetry:
+				activeStage = res.Stage
+				failure = state.TailLines(res.ErrorTail, 24)
+				_ = level.Info(runlog.From(ctx)).Log("msg", "retrying agent", "attempt", attempt+1, "stage", res.Stage, "failure_kind", res.FailureKind)
+			default:
+				return fmt.Errorf("node %s gate stopped with %s: %s", node.ID, res.Decision, strings.TrimSpace(res.ErrorTail))
+			}
+			break
+		}
+	}
+}
+
+func currentStageName(node NodeSpec) string {
+	if stages := node.EffectiveStages(); len(stages) > 0 {
+		return stages[0].Name
+	}
+	return "dag"
+}
+
+func runGateOnce(ctx context.Context, node NodeSpec, taskName string, gateRunner *gate.GateRunner) error {
+	for {
 		res, err := gateRunner.Verify(ctx, taskName)
 		if err != nil {
 			return fmt.Errorf("gate verification for %s: %w", node.ID, err)
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		switch res.Decision {
 		case gate.DecisionPass:
 			return nil
-		case gate.DecisionStopCircuitBreaker:
-			return fmt.Errorf("node %s circuit breaker tripped: %s", node.ID, res.BreakerState.Reason)
-		case gate.DecisionRetry:
+		case gate.DecisionStagePassed, gate.DecisionStageRolledBack:
+			continue
 		default:
-			return fmt.Errorf("node %s gate stopped with %s: %s", node.ID, res.Decision, strings.TrimSpace(res.ErrorTail))
-		}
-
-		failure = state.TailLines(res.ErrorTail, 24)
-		_ = level.Info(runlog.From(ctx)).Log("msg", "retrying agent", "attempt", attempt+1, "failure_kind", res.FailureKind)
-	}
-}
-
-func runGateOnce(ctx context.Context, node NodeSpec, taskName string, gateRunner *gate.GateRunner) error {
-	res, err := gateRunner.Verify(ctx, taskName)
-	if err != nil {
-		return fmt.Errorf("gate verification for %s: %w", node.ID, err)
-	}
-	if res.Decision != gate.DecisionPass {
-		return fmt.Errorf("node %s gate failed: %s", node.ID, strings.TrimSpace(res.ErrorTail))
-	}
-	return nil
-}
-
-func buildNodePrompt(node NodeSpec, failure string, attempt int) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "# DAG node %s\n\n", node.ID)
-	fmt.Fprintf(&b, "Implement the assigned node in this worktree. This is repair attempt %d.\n\n", attempt)
-	if strings.TrimSpace(node.Description) != "" {
-		fmt.Fprintf(&b, "## Description\n%s\n\n", strings.TrimSpace(node.Description))
-	}
-	b.WriteString("## Allowed write set\n")
-	if len(node.WriteSet) == 0 {
-		b.WriteString("- No files are declared writable.\n")
-	} else {
-		for _, path := range node.WriteSet {
-			fmt.Fprintf(&b, "- %s\n", path)
+			return fmt.Errorf("node %s gate failed: %s", node.ID, strings.TrimSpace(res.ErrorTail))
 		}
 	}
-	fmt.Fprintf(&b, "\n## Gate command\n`%s`\n", strings.TrimSpace(node.GateCmd))
-	b.WriteString("Only modify files in the declared write set. Run the gate command locally when useful. Do not modify tests, specifications, or gate configuration to hide failures.\n")
-	if strings.TrimSpace(failure) != "" {
-		fmt.Fprintf(&b, "\n## Previous gate failure\n```text\n%s\n```\nFix the failure and leave the worktree ready for another gate run.\n", failure)
-	}
-	return b.String()
 }

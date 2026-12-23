@@ -19,8 +19,8 @@ test-race:
 
 # 核心离散数学不变量与解析器 Fuzz 冒烟（按包存在情况自动触发）
 fuzz:
-	@if go test -list '^Fuzz' ./pkg/loop/... 2>/dev/null | grep -q '^Fuzz'; then \
-		go test -fuzz=FuzzNormalize -fuzztime=5s ./pkg/loop/...; \
+	@if go test -list '^Fuzz' ./pkg/gate/... 2>/dev/null | grep -q '^Fuzz'; then \
+		go test -fuzz=FuzzNormalize -fuzztime=5s ./pkg/gate/...; \
 	fi
 	@if go test -list '^Fuzz' ./pkg/dag/... 2>/dev/null | grep -q '^Fuzz'; then \
 		go test -fuzz=FuzzDAG -fuzztime=5s ./pkg/dag/...; \

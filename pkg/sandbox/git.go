@@ -38,6 +38,105 @@ func BranchName(taskName string) string {
 	return "loop/" + taskName
 }
 
+// CurrentBranch returns the checked-out branch name in RootDir, or empty string if detached.
+func (m *GitManager) CurrentBranch(ctx context.Context) (string, error) {
+	out, err := runGit(ctx, m.RootDir, "branch", "--show-current")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// BranchExists reports whether refs/heads/<branch> exists in RootDir.
+func (m *GitManager) BranchExists(ctx context.Context, branch string) (bool, error) {
+	return m.branchExists(ctx, branch)
+}
+
+// EnsureBranch creates branch at startPoint (default HEAD) if it does not already exist,
+// without switching the caller's checked-out branch.
+func (m *GitManager) EnsureBranch(ctx context.Context, branch, startPoint string) error {
+	exists, err := m.branchExists(ctx, branch)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	if strings.TrimSpace(startPoint) == "" {
+		startPoint = "HEAD"
+	}
+	if _, err := runGit(ctx, m.RootDir, "branch", branch, startPoint); err != nil {
+		return fmt.Errorf("create branch %s at %s: %w", branch, startPoint, err)
+	}
+	return nil
+}
+
+// MergeBranch merges branch into the currently checked-out branch with --no-ff.
+func (m *GitManager) MergeBranch(ctx context.Context, branch, msg string) error {
+	if strings.TrimSpace(msg) == "" {
+		msg = "Merge " + branch
+	}
+	if _, err := runGit(ctx, m.RootDir, "merge", "--no-ff", branch, "-m", msg); err != nil {
+		return fmt.Errorf("merge branch %s: %w", branch, err)
+	}
+	return nil
+}
+
+// DeleteBranch deletes a local branch using -d (or -D when force is true).
+func (m *GitManager) DeleteBranch(ctx context.Context, branch string, force bool) error {
+	flag := "-d"
+	if force {
+		flag = "-D"
+	}
+	if _, err := runGit(ctx, m.RootDir, "branch", flag, branch); err != nil {
+		return fmt.Errorf("delete branch %s: %w", branch, err)
+	}
+	return nil
+}
+
+// MergeCommitIntoBranch merges commitSHA into targetBranch without modifying the caller's
+// checked-out branch (when targetBranch is not currently checked out, it uses a temporary worktree).
+func (m *GitManager) MergeCommitIntoBranch(ctx context.Context, targetBranch, commitSHA, msg string) error {
+	if strings.TrimSpace(commitSHA) == "" {
+		return fmt.Errorf("commit SHA is required for merge into %s", targetBranch)
+	}
+	if strings.TrimSpace(msg) == "" {
+		msg = "Merge " + commitSHA
+	}
+	current, err := m.CurrentBranch(ctx)
+	if err != nil {
+		return err
+	}
+	if current == targetBranch {
+		if _, err := runGit(ctx, m.RootDir, "merge", "--no-ff", commitSHA, "-m", msg); err != nil {
+			return fmt.Errorf("merge %s into %s: %w", commitSHA, targetBranch, err)
+		}
+		return nil
+	}
+
+	tmpDir, err := os.MkdirTemp("", "looper-integrate-*")
+	if err != nil {
+		return fmt.Errorf("create temp integration worktree dir: %w", err)
+	}
+	// git worktree add requires a non-existing path or empty dir; remove the placeholder first.
+	// Ignore removal error because git worktree add will fail explicitly if the path is unusable.
+	_ = os.RemoveAll(tmpDir)
+	defer func() {
+		// Best-effort teardown so cleanup errors do not mask the merge result.
+		_, _ = runGit(context.WithoutCancel(ctx), m.RootDir, "worktree", "remove", "--force", tmpDir)
+		_, _ = runGit(context.WithoutCancel(ctx), m.RootDir, "worktree", "prune")
+		_ = os.RemoveAll(tmpDir)
+	}()
+
+	if _, err := runGit(ctx, m.RootDir, "worktree", "add", tmpDir, targetBranch); err != nil {
+		return fmt.Errorf("checkout integration branch %s: %w", targetBranch, err)
+	}
+	if _, err := runGit(ctx, tmpDir, "merge", "--no-ff", commitSHA, "-m", msg); err != nil {
+		return fmt.Errorf("merge %s into %s: %w", commitSHA, targetBranch, err)
+	}
+	return nil
+}
+
 // CheckBaseBranch verifies the requested integration branch without switching the caller's checkout.
 func (m *GitManager) CheckBaseBranch(ctx context.Context, base string) error {
 	if base == "" {
@@ -57,18 +156,26 @@ const initialSnapshot = "loop: initial snapshot"
 
 // Create initializes a new task without replacing an existing worktree or branch.
 func (m *GitManager) Create(ctx context.Context, taskName string) (string, error) {
-	return m.create(ctx, taskName, false)
+	return m.create(ctx, taskName, false, "HEAD")
 }
 
 // CreateDAG creates a node worktree, allowing safe retries only for DAG tasks.
 func (m *GitManager) CreateDAG(ctx context.Context, taskName string) (string, error) {
+	return m.CreateDAGFrom(ctx, taskName, "HEAD")
+}
+
+// CreateDAGFrom creates a DAG node worktree starting at startRef (defaults to HEAD).
+func (m *GitManager) CreateDAGFrom(ctx context.Context, taskName, startRef string) (string, error) {
 	if !strings.HasPrefix(taskName, "dag-") || taskName == "dag-" || strings.Contains(taskName, "/") {
 		return "", fmt.Errorf("invalid DAG task name %q", taskName)
 	}
-	return m.create(ctx, taskName, true)
+	if strings.TrimSpace(startRef) == "" {
+		startRef = "HEAD"
+	}
+	return m.create(ctx, taskName, true, startRef)
 }
 
-func (m *GitManager) create(ctx context.Context, taskName string, dag bool) (string, error) {
+func (m *GitManager) create(ctx context.Context, taskName string, dag bool, startRef string) (string, error) {
 	if err := ValidateTaskName(taskName); err != nil {
 		return "", err
 	}
@@ -88,7 +195,7 @@ func (m *GitManager) create(ctx context.Context, taskName string, dag bool) (str
 	}
 	branch := BranchName(taskName)
 
-	if _, err := runGit(ctx, m.RootDir, "worktree", "add", branchFlag, branch, wtPath, "HEAD"); err != nil {
+	if _, err := runGit(ctx, m.RootDir, "worktree", "add", branchFlag, branch, wtPath, startRef); err != nil {
 		return "", fmt.Errorf("create worktree: %w", err)
 	}
 	cleanupCreated := func(cause error) (string, error) {

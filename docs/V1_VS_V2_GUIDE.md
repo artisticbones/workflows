@@ -1,5 +1,7 @@
 # Looper v1 vs v2 使用指南与能力跃迁手册
 
+> **架构演进说明**：单任务线性闭环（原 `pkg/loop`）已与 DAG 并发调度（`pkg/dag`）合并为**统一 Blueprint 执行引擎**。现有单任务命令（`looper run <task>` / `start` / `verify` / `report` / `cleanup`）与 MCP 5 个工具保持兼容（单任务在内部隐式转换为 `merge_policy: manual`、`verify_first: true` 的单节点 Blueprint）；多节点与全生命周期管理请使用 `looper blueprint {init,validate,plan,run,status,resume,cleanup}`。
+
 这份文档回答四个核心问题：
 1. **一期（v1）和二期（v2）各自怎么用？**
 2. **怎么证明程序真的变得更强壮了？**
