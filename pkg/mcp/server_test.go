@@ -18,7 +18,7 @@ import (
 
 	"github.com/artisticbones/workflows/pkg/audit"
 	"github.com/artisticbones/workflows/pkg/config"
-	"github.com/artisticbones/workflows/pkg/loop"
+	"github.com/artisticbones/workflows/pkg/gate"
 	"github.com/artisticbones/workflows/pkg/state"
 )
 
@@ -207,14 +207,14 @@ func TestLoopVerify_ExposesBreakerStateAndKeepsStdoutClean(t *testing.T) {
 		require.Len(t, lastResp.BreakerState.LastErrorFingerprint, 16)
 
 		if round < 3 {
-			require.Equal(t, loop.BreakerStatusOK, lastResp.CircuitStatus)
+			require.Equal(t, gate.BreakerStatusOK, lastResp.CircuitStatus)
 			require.False(t, lastResp.BreakerState.Tripped)
 		} else {
-			require.Equal(t, loop.BreakerStatusTripped, lastResp.CircuitStatus)
+			require.Equal(t, gate.BreakerStatusTripped, lastResp.CircuitStatus)
 			require.True(t, lastResp.BreakerState.Tripped)
 			require.Equal(t, 3, lastResp.BreakerState.ConsecutiveSameError)
 			require.Equal(t, "STOP_CIRCUIT_BREAKER", lastResp.Decision)
-			require.Contains(t, lastResp.PhaseTransition, loop.BreakerStatusTripped)
+			require.Contains(t, lastResp.PhaseTransition, gate.BreakerStatusTripped)
 			require.NotContains(t, lastResp.Advice, "verify again")
 			ev, err := state.Load(dir, "mcp-breaker-task")
 			require.NoError(t, err)
