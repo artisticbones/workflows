@@ -171,8 +171,15 @@ looper cleanup feat-order --merge
 | `audit` | 调用审查 Agent 检查规则冲突，`--prompt-only` 仅生成提示 |
 | `start <task>` | 从当前 HEAD 创建任务分支和隔离工作区 |
 | `verify --task <task>` | 验证当前阶段一次，可用 `--stage` 指定阶段。更新状态，可能还原受保护文件、提交检查点或回滚 |
-| `run <task>` | 创建或复用工作区，自动验证、调用 Agent 修复，或恢复暂停的任务 |
-| `run --blueprint <path>` | 解析 `BLUEPRINT.yaml`，基于 Kahn 拓扑排序与写集合不相交约束多 Worktree 并发调度并自动合入 |
+| `run <task>` | 将任务隐式构造成单节点 Blueprint（`merge_policy: manual`、`verify_first: true`），复用统一执行器创建/复用工作区、验证并调用 Agent 修复 |
+| `run --blueprint <path>` | 兼容别名：委托给 `looper blueprint run <path>` |
+| `blueprint init [path]` | 从内置模板（`single-stage`、`multi-stage`、`parallel-modules`、`refactor-fuzz`）生成 Blueprint YAML（`--list-templates` 查看全部） |
+| `blueprint validate <path>` | 校验 Blueprint Schema、依赖图环检测、`gate_cmd`/`stages`、`merge_policy` 与 `required_docs` |
+| `blueprint plan <path>` | 预览拓扑顺序、并发波次（waves）及因 `write_set` 重叠被串行化的节点对 |
+| `blueprint run <path>` | 调度执行 Blueprint，支持 `--merge-policy auto|manual`、`--fail-fast`、`--max-concurrency` 与自定义 `--state-dir` |
+| `blueprint status [name]` | 查看蓝图运行态（默认 `.loop/state/blueprints/<name>/run.json`，支持 `--state-dir` 与 `--json`） |
+| `blueprint resume <name>` | 跳过已通过节点，从暂停/中断节点（含 `pending_resume`）继续执行 |
+| `blueprint cleanup <name>` | 可选合并集成分支 `loop/<name>`（`--merge`）并清理残留工作树与分支 |
 | `report --task <task>` | 生成或刷新交付报告 |
 | `cleanup <task> --merge` | 检查合入条件，合并到当前分支并清理工作区和任务分支 |
 | `mcp` | 启动 stdio 服务，供客户端调用工具 |
@@ -309,10 +316,9 @@ looper audit --dir /path/to/your-project --prompt-only
 ├── pkg/
 │   ├── config/         # .loop/config.yaml、多语言 stages 预设与共享 SessionGuidelines
 │   ├── state/          # 原子状态落盘、轨迹和归档
-│   ├── sandbox/        # Git Worktree 沙箱、防篡改回滚、变更文件与历史提交查询
+│   ├── sandbox/        # Git Worktree 沙箱、集成分支、防篡改回滚、变更文件与历史提交查询
 │   ├── gate/           # 多阶段状态机、错误指纹熔断、SHA-256 防篡改、Go AST 反作弊、Doctor 与超时清理
-│   ├── loop/           # 无人值守执行与中断恢复
-│   ├── dag/            # BLUEPRINT.yaml 解析、Kahn 拓扑排序与写集合不相交并发调度器
+│   ├── dag/            # 统一 Blueprint 执行引擎（Schema、内置模板、run.json、Plan、Kahn DAG 与单任务隐式转换）
 │   ├── report/         # 确定性无建议交付报告与失败→成功防坑规则蒸馏 (REPORT.md + JSON)
 │   ├── adapter/        # 外部无头 Agent CLI 适配器
 │   ├── audit/          # 提示词与命令对冲审查
