@@ -808,11 +808,12 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 			preserveTree = true
 			return output, fmt.Errorf("merge %s into %s: %w", node.ID, s.integrationBranch, err)
 		}
-		if err := sb.Cleanup(ctx, taskName, false, true); err != nil {
+		if err := sb.Cleanup(finalCtx, taskName, false, true); err != nil {
 			preserveTree = true
-			return output, fmt.Errorf("cleanup %s after integration merge: %w", node.ID, err)
+			_ = level.Warn(logger).Log("msg", "post-merge worktree cleanup failed; node remains passed and merged", "node", node.ID, "task", taskName, "worktree", wtPath, "err", err.Error())
+		} else {
+			cleanedUp = true
 		}
-		cleanedUp = true
 		s.recordNodeArchive(node.ID, taskName)
 		return output, nil
 	}

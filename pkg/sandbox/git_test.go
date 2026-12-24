@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -441,4 +442,92 @@ func TestWorktreeIsolation(t *testing.T) {
 	require.Error(t, mgr.Cleanup(ctx, "same", false, true))
 	require.DirExists(t, dir)
 	require.NoError(t, other.Cleanup(ctx, "wt-same", false, true))
+}
+
+func TestRemoveWorktreeWithCheck(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		removeErr      string
+		unregistered   bool
+		checkErr       error
+		wantErr        string
+		wantCalls      int
+		wantCheckCalls int
+		wantDirRemoved bool
+	}{
+		{
+			name:           "unregistered worktree is treated as idempotently removed",
+			removeErr:      "exit status 128 (fatal: 'wt' is not a working tree)",
+			unregistered:   true,
+			wantCalls:      1,
+			wantCheckCalls: 1,
+			wantDirRemoved: true,
+		},
+		{
+			name:           "still registered worktree retries and returns error",
+			removeErr:      "exit status 128 (fatal: 'wt' is not a working tree)",
+			unregistered:   false,
+			wantErr:        "is not a working tree",
+			wantCalls:      4,
+			wantCheckCalls: 4,
+			wantDirRemoved: false,
+		},
+		{
+			name:           "registration check error retries and returns remove error",
+			removeErr:      "exit status 128 (fatal: 'wt' is not a working tree)",
+			checkErr:       errors.New("git worktree list failed"),
+			wantErr:        "is not a working tree",
+			wantCalls:      4,
+			wantCheckCalls: 4,
+			wantDirRemoved: false,
+		},
+		{
+			name:           "non-working-tree error retries without checking registration",
+			removeErr:      "exit status 128 (fatal: permission denied)",
+			wantErr:        "permission denied",
+			wantCalls:      4,
+			wantCheckCalls: 0,
+			wantDirRemoved: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			wt := filepath.Join(t.TempDir(), "dag-node")
+			require.NoError(t, os.MkdirAll(wt, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(wt, "leftover.txt"), []byte("x"), 0o644))
+
+			mgr := NewGitManager(t.TempDir())
+			calls, checkCalls := 0, 0
+			err := mgr.removeWorktreeWithCheck(
+				t.Context(),
+				[]string{"worktree", "remove", "--force", wt},
+				wt,
+				func() (bool, error) {
+					checkCalls++
+					return tt.unregistered, tt.checkErr
+				},
+				func(context.Context, string, ...string) (string, error) {
+					calls++
+					return "", errors.New(tt.removeErr)
+				},
+			)
+			require.Equal(t, tt.wantCalls, calls)
+			require.Equal(t, tt.wantCheckCalls, checkCalls)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.wantDirRemoved {
+				require.NoDirExists(t, wt)
+			} else {
+				require.DirExists(t, wt)
+			}
+		})
+	}
 }
