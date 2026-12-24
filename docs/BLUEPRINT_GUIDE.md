@@ -65,6 +65,11 @@ merge_policy: "manual"         # 可选，显式蓝图默认 auto；manual 通�
 # lint_cmd: "go vet ./..."     # 可选，蓝图级 lint 命令
 # required_docs:               # 可选，蓝图级前置文档校验与保护
 #   - ".loop/SPEC.md"
+# post_run:                    # 可选，终态钩子（passed/failed/paused 均在主仓库触发）
+#   cmd: 'evaluator score --repo "{{REPO_DIR}}" --run-json "{{RUN_JSON}}" --format json'
+#   timeout_sec: 120           # 默认 120s
+#   fail_on_error: false       # 默认 Advisory 观测模式，不改变 looper 退出码
+#   min_score: 0               # >0 时解析 stdout JSON 的 final_score，低于阈值返回非 0
 
 nodes:
   - id: "N1_REDIS_STORE"
@@ -91,7 +96,30 @@ nodes:
 
 ---
 
-## 三、核心不变量与可运行验证命令
+## 三、`post_run` 终态钩子与观测契约
+
+`post_run` 可配置在 `.loop/config.yaml` 或 `BLUEPRINT.yaml` 顶层（蓝图级配置优先）。钩子在运行达到 `passed`、`failed` 或 `paused` 后于主仓库执行一次，绝不进入节点 Worktree 或触发 Agent 重试。
+
+**注入的环境变量与模板占位符**：
+
+| 环境变量 | 占位符 | 说明 |
+| :--- | :--- | :--- |
+| `LOOPER_REPO_DIR` | `{{REPO_DIR}}` | 主仓库根目录 |
+| `LOOPER_STATE_DIR` | `{{STATE_DIR}}` | 状态目录（默认 `.loop/state`） |
+| `LOOPER_BLUEPRINT_NAME` | `{{BLUEPRINT_NAME}}` | 蓝图名或单任务名 |
+| `LOOPER_RUN_JSON` | `{{RUN_JSON}}` | 本次运行的 `run.json` 路径 |
+| `LOOPER_RUN_STATUS` | `{{RUN_STATUS}}` | `passed` \| `failed` \| `paused` |
+| `LOOPER_SINGLE_TASK` | — | `true` \| `false` |
+
+若命令 `stdout`（或最后一行）输出包含 `raw_score` / `final_score` 的 JSON 对象，`looper` 会自动将其回填至 `run.json` 的 `post_run` 字段；设置 `min_score > 0` 时，分数缺失或低于阈值将返回非 0 退出码。
+
+**配套遥测字段（均为 `omitempty`）**：
+- `run.json`：`schema_version`、`max_concurrency`、`total_duration_ms`、`rule_snapshot_hash`、`rule_hashes`、`post_run`；
+- `evidence.json`：`Execution` 新增 `agent_model`、`duration_ms`、`rule_snapshot_hash`、`rule_hashes`、`total_prompt_bytes`、`total_stdout_bytes`、`total_stderr_bytes`；`RoundRecord` 新增 `gate_duration_ms`、`agent_duration_ms`、`agent_exit_code`、`prompt_bytes`、`stdout_bytes`、`stderr_bytes`。
+
+---
+
+## 四、核心不变量与可运行验证命令
 
 | 工程保障 | 实现位置 | 验证命令 |
 | :--- | :--- | :--- |
@@ -103,6 +131,7 @@ nodes:
 | **MCP 协议纯净与熔断状态透出** | `pkg/mcp/server.go` | `go test -v -run "TestLoopVerify_ExposesBreakerStateAndKeepsStdoutClean" ./pkg/mcp/...` |
 | **对比轨迹蒸馏报告** | `pkg/report/pitfalls.go` | `go test -v -run "TestGenerate_IncludesDistilledPitfallsFromTrajectory" ./pkg/report/...` |
 | **单任务隐式蓝图与断点续跑** | `pkg/dag/single_task_test.go`、`cmd/blueprint_test.go` | `go test -v -run "TestSingleTask|TestBlueprintCmd" ./pkg/dag/... ./cmd/...` |
+| **`post_run` 钩子与规则快照哈希** | `pkg/dag/postrun.go`、`pkg/config/rules.go` | `go test -v -run "TestScheduler_PostRunHookLifecycle|TestBlueprintValidate_PostRun|TestParseScoreEnvelope" ./pkg/dag/...` 与 `go test -v -run TestComputeRuleSnapshot ./pkg/config/...` |
 
 一键验收目标（[Makefile](../Makefile)）：
 

@@ -125,6 +125,7 @@ looper blueprint cleanup rate-limiter --merge
   - `auto`（显式 `BLUEPRINT.yaml` 缺省值）：节点通过后直接合入当前分支并归档清理；失败时保存 `changes.patch` 并归档清理。
   - `manual`（`looper run <task>` 隐式蓝图固定值）：单任务保留 `loop/<task>` 分支；多节点蓝图创建临时集成分支 `loop/<name>` 承接节点合入（下游节点自动从该集成分支派生），不修改主分支，待 `blueprint cleanup <name> --merge` 审阅合入；Agent 失败或超时时保留 worktree 与 `pending_resume` 以供续跑。
 - **失败隔离（`fail_fast`）**：默认 `true`（任一节点失败立即取消其他运行中节点）；设为 `false` 时仅跳过失败节点的下游依赖，独立节点继续完成。该配置会持久化至 `run.json` 并在 `blueprint resume` 时恢复。
+- **终态钩子（`post_run`）**：可在 `.loop/config.yaml` 或 `BLUEPRINT.yaml` 顶层配置独立终态命令（如对接外部 `evaluator`）。无论终态为 `passed` / `failed` / `paused`，均在主仓库执行一次且绝不触发 Agent 重试；默认 Advisory 观测模式，显式设置 `fail_on_error: true` 或 `min_score > 0`（解析 stdout JSON 中的 `final_score`）时才返回非 0。
 - **写集合校验**：声明了非空 `write_set` 的节点在门禁阶段校验变更文件是否越界（越界记录 `failure_kind="write_set"`）。
 - **空测试提示**：节点可用 `allow_empty_tests: true`（兼容旧别名 `allow_empty: true`）放行零测试执行。
 - **节点重跑保护**：仅在分支已合入 `HEAD` 或仅多出一次空初始快照且工作树完全干净时才重置重建 DAG 工作树；有未提交/未跟踪/忽略文件或未合入提交时保留现场并报错。
@@ -234,9 +235,10 @@ looper blueprint cleanup my-blueprint --dir /path/to/target-project --merge
 
 ### 超时、恢复与数据布局
 
-- `gates.timeout_sec` 限制每条门禁命令（默认 120 秒）；`agents.timeout_sec` 限制每次 Agent 调用与审查（默认 600 秒）。
+- `gates.timeout_sec` 限制每条门禁命令（默认 120 秒）；`agents.timeout_sec` 限制每次 Agent 调用与审查（默认 600 秒）；`post_run.timeout_sec` 限制终态钩子（默认 120 秒）。
 - 新任务默认创建在 `.loop/worktrees/<task>`（可通过 `sandbox.worktree_dir` 配置相对/绝对路径，设为 `..` 兼容 `../wt-<task>`）。
-- 蓝图运行态默认持久化于 `.loop/state/blueprints/<name>/run.json`（可通过 `--state-dir` 自定义）。
+- 蓝图运行态与单任务执行态统一持久化于 `.loop/state/blueprints/<name>/run.json`（可通过 `--state-dir` 自定义），包含 `schema_version`、`max_concurrency`、`total_duration_ms`、`rule_snapshot_hash`、`rule_hashes` 与可选 `post_run` 结果。
+- `evidence.json` 额外以 `omitempty` 方式记录每轮 `gate_duration_ms`、`agent_duration_ms`、`agent_exit_code`、`prompt_bytes`、`stdout_bytes`、`stderr_bytes` 及执行级 `agent_model`、`duration_ms`、`total_*_bytes` 与规则快照哈希，向后兼容既有状态与归档。
 - 清理任务工作树前自动归档到主仓库 `.loop/state/<task>/runs/<UTC 时间戳-随机后缀>/`（含 `evidence.json`、`REPORT.md`、`report.json`、`protected_hashes.json`、`ast_signatures.json`、`trajectory.jsonl`、`prompt_*.md`、失败备份 `changes.patch` 与清理结果 `cleanup.json`）。
 - 进度日志以 UTC logfmt 写入 `stderr`（Agent 与门禁每 30 秒输出耗时与工作区变更数），`stdout` 保留给命令结果、`--json` 与 MCP 协议。
 - 暂停期间请勿用 `verify` 查看进度，它会实际执行验证并清除 `pending_resume`。
@@ -277,13 +279,13 @@ looper audit --dir /path/to/your-project --prompt-only
 │   ├── executil/       # 跨平台进程组与整棵进程树终止 (proc_unix.go / proc_windows.go)
 │   └── runlog/         # stderr UTC logfmt 日志与定时进度心跳
 ├── pkg/
-│   ├── config/         # .loop/config.yaml、多语言预设与共享 SessionGuidelines
-│   ├── state/          # 原子状态落盘、轨迹 jsonl 与归档
+│   ├── config/         # .loop/config.yaml、PostRunConfig、规则快照哈希、多语言预设与共享 SessionGuidelines
+│   ├── state/          # 原子状态落盘（含遥测字段）、轨迹 jsonl 与归档
 │   ├── sandbox/        # Git Worktree 沙箱、集成分支、防篡改还原、SavePatch 与进度探针
-│   ├── gate/           # 多阶段门禁、错误指纹熔断、SHA-256 防篡改、Go AST 反作弊与 Doctor
-│   ├── dag/            # 统一 Blueprint 执行引擎（Schema、模板、run.json、Plan、Kahn DAG 与单任务转换）
+│   ├── gate/           # 多阶段门禁（含耗时统计）、错误指纹熔断、SHA-256 防篡改、Go AST 反作弊与 Doctor
+│   ├── dag/            # 统一 Blueprint 执行引擎（Schema、模板、run.json、Plan、Kahn DAG、post_run 钩子与单任务转换）
 │   ├── report/         # 确定性无建议交付报告与失败→成功防坑规则蒸馏
-│   ├── adapter/        # 外部无头 Agent CLI 适配器
+│   ├── adapter/        # 外部无头 Agent CLI 适配器（含 ExecuteWithMeta 遥测采集）
 │   ├── audit/          # 只读语义对冲审查
 │   └── mcp/            # stdio MCP Server（5 工具 + loop_workflow Prompt）
 ├── examples/           # BLUEPRINT.yaml 教学样例

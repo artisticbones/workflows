@@ -80,10 +80,11 @@ flowchart TD
 ### 3.3 核心引擎包（`pkg/`）
 
 #### 1. `pkg/config` — 配置、语言预设与会话规范
-- `pkg/config/config.go`：定义 `.loop/config.yaml`（`SandboxConfig`、`GatesConfig`、`StageConfig`、`CircuitBreakerConfig`、`AgentsConfig`）；内置 `go`/`node`/`python`/`rust`/`generic` 预设与 `DetectLanguage`；维护 `SessionGuidelines`、`BuildSessionInstructions`；分离可写命令表 `agents.commands` 与只读审查命令表 `agents.audit_commands`。
+- `pkg/config/config.go`：定义 `.loop/config.yaml`（`SandboxConfig`、`GatesConfig`、`StageConfig`、`CircuitBreakerConfig`、`AgentsConfig`、`PostRunConfig`）；内置 `go`/`node`/`python`/`rust`/`generic` 预设与 `DetectLanguage`；维护 `SessionGuidelines`、`BuildSessionInstructions`；分离可写命令表 `agents.commands` 与只读审查命令表 `agents.audit_commands`。
+- `pkg/config/rules.go`：提供 `ComputeRuleSnapshot`，对 `.loop/config.yaml`、`AGENTS.md` / `agent.md` 及项目本地 `SKILL.md` 计算 SHA-256 映射与确定性总快照哈希。
 
 #### 2. `pkg/state` — 原子状态持久化、轨迹与归档
-- `pkg/state/store.go`：以“同目录临时文件 + `Sync` + `os.Rename`”原子读写 `evidence.json`（含 `BaseCommit`、`VerifiedCommit`、`CurrentStageIndex`、`CurrentPhase`、`ProtectedHashes`、`BreakerState`、`PendingResume`、`Execution`、`Stages`、`History`）；提供 `SaveJSON`、`TailLines`。
+- `pkg/state/store.go`：以“同目录临时文件 + `Sync` + `os.Rename`”原子读写 `evidence.json`（含 `BaseCommit`、`VerifiedCommit`、`CurrentStageIndex`、`CurrentPhase`、`ProtectedHashes`、`BreakerState`、`PendingResume`、`Execution`、`Stages`、`History`）；以 `omitempty` 方式扩展每轮与执行级遥测字段（耗时、退出码、Prompt/输出字节数、模型标识与规则快照哈希）；提供 `SaveJSON`、`TailLines`。
 - `pkg/state/trajectory.go`：追加与读取奖励轨迹 `trajectory.jsonl`（`1.0` / `0.0` / `-1.0`）。
 - `pkg/state/archive.go`：清理前原子归档运行文件（含 `evidence.json`、`REPORT.md`、`report.json`、`protected_hashes.json`、`ast_signatures.json`、`trajectory.jsonl`、`changes.patch`、`prompt_*.md`）至主仓库 `.loop/state/<task>/runs/<id>/`，并提供 `LatestArchive`。
 
@@ -100,17 +101,18 @@ flowchart TD
 - `pkg/gate/doctor.go`：`RunDoctor` 与 `CheckAgentExecutable`。
 
 #### 5. `pkg/dag` — 统一 Blueprint 执行引擎
-- `pkg/dag/blueprint.go`：`Blueprint` / `NodeSpec` schema 与校验（`Validate` / `ValidateRunnable`）、`EffectiveMergePolicy`（显式缺省 `auto`）、`EffectiveStages`、`WriteSetsOverlap`（含目录前缀重叠）、`FromTaskConfig`（将单任务转为 `merge_policy: manual`、`verify_first: true` 的单节点蓝图）。
+- `pkg/dag/blueprint.go`：`Blueprint` / `NodeSpec` schema 与校验（`Validate` / `ValidateRunnable`，含 `PostRun` 校验）、`EffectiveMergePolicy`（显式缺省 `auto`）、`EffectiveStages`、`WriteSetsOverlap`（含目录前缀重叠）、`FromTaskConfig`（将单任务转为 `merge_policy: manual`、`verify_first: true` 并透传 `PostRun` 的单节点蓝图）。
 - `pkg/dag/templates.go`：内置模板注册表与渲染（`single-stage`、`multi-stage`、`parallel-modules`、`refactor-fuzz`）。
-- `pkg/dag/state.go`：`BlueprintRunState` / `NodeRunState`（含 `fail_fast`）原子持久化于 `.loop/state/blueprints/<name>/run.json`（支持 `ResolveStateDir` 自定义 `--state-dir`），以及 `WriteFileAtomic`。
-- `pkg/dag/executor.go`：`Plan` 拓扑波次预览与 `PreflightWarnings`、`ErrAgentPaused`、`resumeInterruptedAgent`、`executeAgentOrPause`、`runVerifyFirstLoop`、统一 Prompt 构建（注入 `config.BuildSessionInstructions` 与 `required_docs`）。
-- `pkg/dag/scheduler.go`：Kahn 拓扑排序（`TopoSort` / `ErrCycleDetected`）、写集合不相交并发调度、`fail_fast` 控制、`merge_policy` 分流、`CheckProtectedNewTestDeadlock`（覆盖 `gate_cmd` 与 `stages:`）、`resume` 终态保护与 `Attempts` 累加、`changes.patch` 失败备份。
+- `pkg/dag/state.go`：`BlueprintRunState` / `NodeRunState`（含 `schema_version`、`max_concurrency`、`fail_fast`、`rule_snapshot_hash`、`rule_hashes`、`total_duration_ms`、`post_run`）原子持久化于 `.loop/state/blueprints/<name>/run.json`（支持 `ResolveStateDir` 自定义 `--state-dir`），以及 `WriteFileAtomic`。
+- `pkg/dag/postrun.go` / `postrun_windows.go` / `postrun_unix.go`：在主仓库跨平台执行终态 `post_run` 钩子（Windows 通过 `SysProcAttr.CmdLine` 保留引号与 JSON 参数），注入 `LOOPER_*` 环境变量与 `{{...}}` 占位符，解析可选 JSON 评分并按 Advisory / `fail_on_error` / `min_score` 处理退出码。
+- `pkg/dag/executor.go`：`Plan` 拓扑波次预览与 `PreflightWarnings`、`ErrAgentPaused`、`resumeInterruptedAgent`、`executeAgentOrPause`、`runVerifyFirstLoop`、`nodeTelemetry`（回填 Agent 耗时/退出码/字节数）、统一 Prompt 构建（注入 `config.BuildSessionInstructions` 与 `required_docs`）。
+- `pkg/dag/scheduler.go`：Kahn 拓扑排序（`TopoSort` / `ErrCycleDetected`）、写集合不相交并发调度、`fail_fast` 控制、`merge_policy` 分流、单任务统一写 `run.json` 与 `Execution` 遥测、收尾触发 `post_run`、`CheckProtectedNewTestDeadlock`、`resume` 终态保护与 `Attempts` 累加、`changes.patch` 失败备份。
 
 #### 6. `pkg/report` — 确定性无建议交付报告与对比蒸馏
 - `pkg/report/report.go` / `derive.go` / `pitfalls.go` / `render.go`：零 LLM 参与，依据 `evidence.json`、`trajectory.jsonl`、`.loop/SPEC.md` 与 Git 历史生成 `REPORT.md` / `report.json`（含归档只读加载 `LoadArchive`）；人工决策项不包含修复建议。
 
 #### 7. `pkg/adapter` — 外部无头 Agent CLI 适配器
-- `pkg/adapter/adapter.go`：支持 `{{PROMPT}}`、`{{PROMPT_FILE}}`、`{{WORKDIR}}` 占位符或 stdin 传参；提供 `Execute`（`agents.commands`）与 `ExecuteAudit`（`agents.audit_commands`），共用 `agents.timeout_sec`（默认 600s）。
+- `pkg/adapter/adapter.go`：支持 `{{PROMPT}}`、`{{PROMPT_FILE}}`、`{{WORKDIR}}` 占位符或 stdin 传参；提供 `Execute`、`ExecuteWithMeta`（返回 `ExecMeta`：模型、耗时、退出码、字节数）与 `ExecuteAudit`，共用 `agents.timeout_sec`（默认 600s）。
 
 #### 8. `pkg/audit` — 只读语义对冲审查
 - `pkg/audit/collect.go` / `audit.go` / `parse.go`：汇总提示词与配置资产、脱敏仓库外路径、在严格空临时目录执行只读审查 CLI 并仅从 `stdout` 解析裁决 JSON；存在 `HIGH` 级发现时返回非 0。
@@ -141,7 +143,12 @@ flowchart TD
     ErrCheck -- "是 (manual/单任务)" --> Pause["写入 pending_resume，保留工作树"]
     ErrCheck -- "是 (auto)" --> Patch["保存 changes.patch，归档并清理"]
     ErrCheck -- "否 (PASS)" --> Finish["更新 run.json / 归档 / 合入分流"]
+    Pause --> PostRun["post_run 终态钩子 (主仓库)<br/>passed / failed / paused 均触发"]
+    Patch --> PostRun
+    Finish --> PostRun
 ```
+
+- `post_run` 钩子脱离已取消的调度上下文独立计时，通过 `LOOPER_*` 环境变量与 `{{REPO_DIR}}` / `{{STATE_DIR}}` / `{{BLUEPRINT_NAME}}` / `{{RUN_JSON}}` / `{{RUN_STATUS}}` 占位符接收运行元数据；默认仅告警不改变退出码，显式设置 `fail_on_error: true` 或 `min_score > 0` 时返回非 0。
 
 - `blueprint resume <name>` 拒绝 `merged` / `cleaned` 终态蓝图，恢复持久化在 `run.json` 中的 `fail_fast` 与 `merge_policy`，跳过已 `passed` 节点，并在暂停节点上复用原工作树与 `pending_resume` 继续执行（累加 `Attempts`）。
 - 暂停期间请勿用 `verify` 或 `loop_verify` 查看进度，它们会实际执行验证并清除 `pending_resume`。
