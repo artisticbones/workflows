@@ -348,10 +348,25 @@ func (s *Scheduler) executeAgentOrPause(ctx context.Context, node NodeSpec, work
 			"worktree", workDir,
 			"reason", kind,
 		)
-		return fmt.Errorf("%w: paused: agent %q %s at stage %q round %d (worktree preserved at %s); re-run to resume: %w",
-			ErrAgentPaused, run.Agent, kind, run.Stage, run.Round, workDir, err)
+		bpName := ""
+		if telemetry != nil && telemetry.execution != nil {
+			bpName = telemetry.execution.Blueprint
+		}
+		hint := resumeHint(s.opts.SingleTask, bpName, taskName)
+		return fmt.Errorf("%w: paused: agent %q %s at stage %q round %d (worktree preserved at %s); %s: %w",
+			ErrAgentPaused, run.Agent, kind, run.Stage, run.Round, workDir, hint, err)
 	}
 	return fmt.Errorf("agent failed for %s: %w", node.ID, err)
+}
+
+func resumeHint(singleTask bool, bpName, taskName string) string {
+	if singleTask {
+		return fmt.Sprintf("re-run `looper run %s` to resume", taskName)
+	}
+	if trimmed := strings.TrimSpace(bpName); trimmed != "" {
+		return fmt.Sprintf("run `looper blueprint resume %s` to resume", trimmed)
+	}
+	return "run `looper blueprint resume <name>` to resume"
 }
 
 func (s *Scheduler) runVerifyFirstLoop(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, telemetry *nodeTelemetry, preserveOnAgentErr bool) error {

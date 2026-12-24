@@ -493,10 +493,98 @@ func TestExecuteAgentOrPause_LabelsCanceledError(t *testing.T) {
 	require.ErrorIs(t, err, ErrAgentPaused)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Contains(t, err.Error(), `agent "agy" canceled at stage "dag" round 1`)
+	require.Contains(t, err.Error(), "looper blueprint resume <name>")
 	require.Contains(t, logs.String(), "reason=canceled")
 
 	ev, loadErr := state.Load(workDir, taskName)
 	require.NoError(t, loadErr)
 	require.NotNil(t, ev.PendingResume)
 	require.Equal(t, "agy", ev.PendingResume.Agent)
+}
+
+func TestResumeHint(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		singleTask bool
+		bpName     string
+		taskName   string
+		want       string
+	}{
+		{
+			name:       "single task points to looper run",
+			singleTask: true,
+			bpName:     "feat-a",
+			taskName:   "feat-a",
+			want:       "re-run `looper run feat-a` to resume",
+		},
+		{
+			name:       "named blueprint points to looper blueprint resume",
+			singleTask: false,
+			bpName:     "my-bp",
+			taskName:   "dag-N1",
+			want:       "run `looper blueprint resume my-bp` to resume",
+		},
+		{
+			name:       "unnamed blueprint uses placeholder",
+			singleTask: false,
+			bpName:     "",
+			taskName:   "dag-N1",
+			want:       "run `looper blueprint resume <name>` to resume",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, resumeHint(tt.singleTask, tt.bpName, tt.taskName))
+		})
+	}
+}
+
+func TestScheduler_CreateDAGErrorHintsBlueprintResumeWhenPendingResumeExists(t *testing.T) {
+	t.Parallel()
+
+	repo, gitRun := initSingleTaskRepo(t)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("# lb11\n"), 0o644))
+	gitRun("add", "-A")
+	gitRun("commit", "-m", "init")
+
+	sb := sandbox.NewGitManager(repo)
+	wtPath, err := sb.CreateDAG(t.Context(), "dag-N1_PAUSED")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(wtPath, "partial.txt"), []byte("wip\n"), 0o644))
+	require.NoError(t, state.Save(wtPath, "dag-N1_PAUSED", &state.Evidence{
+		TaskName: "dag-N1_PAUSED",
+		PendingResume: &state.ResumeState{
+			Agent:      "agy",
+			Stage:      "dag",
+			Round:      1,
+			PromptFile: state.PromptPath(wtPath, "dag-N1_PAUSED", 1),
+			Reason:     "context canceled",
+		},
+	}))
+
+	bp := &Blueprint{
+		Version:     "1",
+		Name:        "resume-hint-bp",
+		MergePolicy: MergePolicyManual,
+		Nodes: []NodeSpec{
+			{ID: "N1_PAUSED", WriteSet: []string{"partial.txt"}, GateCmd: "echo ok", AllowEmptyTests: true},
+		},
+	}
+	sched := NewScheduler(Options{
+		RootDir:     repo,
+		Config:      config.DefaultConfig(),
+		AgentRunner: &recordingPromptAgent{},
+	})
+	_, err = sched.Run(t.Context(), bp)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "preserving DAG worktree")
+	require.ErrorContains(t, err, "looper blueprint resume resume-hint-bp")
+
+	// Safety boundary preserved: dirty worktree must remain intact.
+	require.FileExists(t, filepath.Join(wtPath, "partial.txt"))
+	require.NoError(t, sb.Cleanup(t.Context(), "dag-N1_PAUSED", false, true))
 }
