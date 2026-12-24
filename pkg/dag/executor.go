@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-kit/log/level"
 
 	"github.com/artisticbones/workflows/internal/runlog"
+	"github.com/artisticbones/workflows/pkg/adapter"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/gate"
 	"github.com/artisticbones/workflows/pkg/sandbox"
@@ -173,7 +175,58 @@ func computeReachability(bp *Blueprint) map[string]map[string]bool {
 	return reach
 }
 
-func (s *Scheduler) resumeInterruptedAgent(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, execution *state.Execution, preserveOnAgentErr bool) (bool, error) {
+type agentMetaExecutor interface {
+	ExecuteWithMeta(ctx context.Context, agentName, workDir, promptFile string) (string, adapter.ExecMeta, error)
+}
+
+type nodeTelemetry struct {
+	execution *state.Execution
+	startedAt time.Time
+	lastMeta  *adapter.ExecMeta
+}
+
+func (t *nodeTelemetry) recordAgent(meta adapter.ExecMeta) {
+	cp := meta
+	t.lastMeta = &cp
+	if t.execution.AgentModel == "" && meta.Model != "" {
+		t.execution.AgentModel = meta.Model
+	}
+	t.execution.TotalPromptBytes += meta.PromptBytes
+	t.execution.TotalStdoutBytes += meta.StdoutBytes
+	t.execution.TotalStderrBytes += meta.StderrBytes
+}
+
+func (t *nodeTelemetry) stampLastRoundOrWarn(ctx context.Context, workDir, taskName string) {
+	if err := t.stampLastRound(workDir, taskName); err != nil {
+		_ = level.Warn(runlog.From(ctx)).Log("msg", "failed to attach agent telemetry to round record", "err", err.Error())
+	}
+}
+
+func (t *nodeTelemetry) stampLastRound(workDir, taskName string) error {
+	if t == nil || t.lastMeta == nil {
+		return nil
+	}
+	meta := t.lastMeta
+	t.lastMeta = nil
+
+	ev, err := state.Load(workDir, taskName)
+	if err != nil {
+		return err
+	}
+	if len(ev.History) == 0 {
+		return nil
+	}
+	idx := len(ev.History) - 1
+	ev.History[idx].AgentDurationMS = meta.Duration.Milliseconds()
+	ev.History[idx].AgentExitCode = meta.ExitCode
+	ev.History[idx].PromptBytes = meta.PromptBytes
+	ev.History[idx].StdoutBytes = meta.StdoutBytes
+	ev.History[idx].StderrBytes = meta.StderrBytes
+	return state.Save(workDir, taskName, ev)
+}
+
+func (s *Scheduler) resumeInterruptedAgent(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, telemetry *nodeTelemetry, preserveOnAgentErr bool) (bool, error) {
+	execution := telemetry.execution
 	ev, err := state.Load(workDir, taskName)
 	if err != nil {
 		return false, fmt.Errorf("load state for resume check: %w", err)
@@ -215,7 +268,7 @@ func (s *Scheduler) resumeInterruptedAgent(ctx context.Context, node NodeSpec, w
 	execution.Agent = pending.Agent
 	execution.Attempts++
 	execution.FailurePhase = "agent"
-	if err := s.executeAgentOrPause(ctx, node, workDir, taskName, gateRunner, pending, output, preserveOnAgentErr); err != nil {
+	if err := s.executeAgentOrPause(ctx, node, workDir, taskName, gateRunner, pending, output, telemetry, preserveOnAgentErr); err != nil {
 		return true, err
 	}
 
@@ -230,14 +283,39 @@ func (s *Scheduler) resumeInterruptedAgent(ctx context.Context, node NodeSpec, w
 	return true, nil
 }
 
-func (s *Scheduler) executeAgentOrPause(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, run state.ResumeState, output *string, preserveOnAgentErr bool) error {
+func (s *Scheduler) executeAgentOrPause(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, run state.ResumeState, output *string, telemetry *nodeTelemetry, preserveOnAgentErr bool) error {
 	agentCtx, activity := runlog.WithActivity(ctx)
 	probe := sandbox.AgentProgressProbe(ctx, workDir, activity)
 	finish := runlog.StartWithProbe(agentCtx, "agent", probe,
 		"task", taskName, "agent", run.Agent, "stage", run.Stage, "round", run.Round,
 		"timeout", gateRunner.Config.Agents.Timeout())
-	agentOut, err := s.opts.AgentRunner.Execute(agentCtx, run.Agent, workDir, run.PromptFile)
+	var (
+		agentOut string
+		meta     adapter.ExecMeta
+		err      error
+	)
+	if metaExec, ok := s.opts.AgentRunner.(agentMetaExecutor); ok {
+		agentOut, meta, err = metaExec.ExecuteWithMeta(agentCtx, run.Agent, workDir, run.PromptFile)
+	} else {
+		start := time.Now()
+		var promptBytes int64
+		if info, statErr := os.Stat(run.PromptFile); statErr != nil {
+			_ = level.Warn(runlog.From(ctx)).Log("msg", "failed to stat prompt file for telemetry", "prompt", run.PromptFile, "err", statErr.Error())
+		} else {
+			promptBytes = info.Size()
+		}
+		agentOut, err = s.opts.AgentRunner.Execute(agentCtx, run.Agent, workDir, run.PromptFile)
+		meta = adapter.ExecMeta{
+			Agent:       run.Agent,
+			Duration:    time.Since(start),
+			PromptBytes: promptBytes,
+			StdoutBytes: int64(len(agentOut)),
+		}
+	}
 	finish(err)
+	if telemetry != nil {
+		telemetry.recordAgent(meta)
+	}
 	// Retain only the last attempt's diagnostic tail, never a growing transcript.
 	*output = strings.Clone(state.TailLines(agentOut, 30))
 	if err == nil {
@@ -273,13 +351,15 @@ func (s *Scheduler) executeAgentOrPause(ctx context.Context, node NodeSpec, work
 	return fmt.Errorf("agent failed for %s: %w", node.ID, err)
 }
 
-func (s *Scheduler) runVerifyFirstLoop(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, execution *state.Execution, preserveOnAgentErr bool) error {
+func (s *Scheduler) runVerifyFirstLoop(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, telemetry *nodeTelemetry, preserveOnAgentErr bool) error {
+	execution := telemetry.execution
 	for {
 		execution.FailurePhase = "gate"
 		res, err := gateRunner.Verify(ctx, taskName)
 		if err != nil {
 			return err
 		}
+		telemetry.stampLastRoundOrWarn(ctx, workDir, taskName)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -318,7 +398,7 @@ func (s *Scheduler) runVerifyFirstLoop(ctx context.Context, node NodeSpec, workD
 			Stage:      res.Stage,
 			Round:      res.Round,
 			PromptFile: promptFile,
-		}, output, preserveOnAgentErr); err != nil {
+		}, output, telemetry, preserveOnAgentErr); err != nil {
 			return err
 		}
 	}
