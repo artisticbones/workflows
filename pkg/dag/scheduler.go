@@ -638,6 +638,14 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 			wtPath, err = sb.CreateDAGFrom(ctx, taskName, startRef)
 			s.gitMu.Unlock()
 			if err != nil {
+				if !s.opts.Resume {
+					// Best-effort probe so callers paused earlier get the right resume command without masking CreateDAGFrom's error.
+					if existingWT, findErr := sb.FindWorktree(ctx, taskName); findErr == nil && existingWT != "" {
+						if ev, loadErr := state.Load(existingWT, taskName); loadErr == nil && ev.PendingResume != nil {
+							return "", fmt.Errorf("create worktree for %s: %w (pending_resume found; %s)", node.ID, err, resumeHint(false, bp.Name, taskName))
+						}
+					}
+				}
 				return "", fmt.Errorf("create worktree for %s: %w", node.ID, err)
 			}
 			if len(bp.RequiredDocs) > 0 {
