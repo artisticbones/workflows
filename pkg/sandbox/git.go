@@ -584,12 +584,7 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 		}
 		merged = true
 	}
-	args := []string{"worktree", "remove"}
-	if force {
-		args = append(args, "--force")
-	}
-	args = append(args, wtPath)
-	if err := removeWorktreeWithRetry(ctx, m.RootDir, args); err != nil {
+	if err := m.removeWorktreeIdempotent(ctx, taskName, wtPath, force); err != nil {
 		return fmt.Errorf("remove worktree: %w", err)
 	}
 
@@ -601,7 +596,7 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 	if force {
 		delFlag = "-D"
 	}
-	if err := removeWorktreeWithRetry(ctx, m.RootDir, []string{"branch", delFlag, branch}); err != nil {
+	if err := runGitWithRetry(ctx, m.RootDir, []string{"branch", delFlag, branch}, runGit, nil); err != nil {
 		return fmt.Errorf("delete branch %s: %w", branch, err)
 	}
 	_ = level.Info(logger).Log("msg", "worktree cleaned", "branch", branch, "merged", merged)
@@ -617,11 +612,69 @@ func matchesAny(s string, patterns []*regexp.Regexp) bool {
 	return false
 }
 
-func removeWorktreeWithRetry(ctx context.Context, rootDir string, args []string) error {
+func isNotWorkingTreeErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "is not a working tree")
+}
+
+// removeWorktreeIdempotent retries transient removal locks while treating an already
+// unregistered worktree (common on Windows when git unregisters metadata before failing
+// to delete a locked residual directory) as removed so prune and branch cleanup proceed.
+func (m *GitManager) removeWorktreeIdempotent(ctx context.Context, taskName, wtPath string, force bool) error {
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, wtPath)
+	return m.removeWorktreeWithCheck(ctx, args, wtPath, func() (bool, error) {
+		reg, err := m.registeredWorktree(ctx, taskName)
+		if err != nil {
+			return false, err
+		}
+		return reg == "", nil
+	}, runGit)
+}
+
+func (m *GitManager) removeWorktreeWithCheck(
+	ctx context.Context,
+	args []string,
+	wtPath string,
+	isUnregistered func() (bool, error),
+	execGit func(context.Context, string, ...string) (string, error),
+) error {
+	return runGitWithRetry(ctx, m.RootDir, args, execGit, func(err error) bool {
+		if !isNotWorkingTreeErr(err) {
+			return false
+		}
+		unreg, checkErr := isUnregistered()
+		if checkErr != nil {
+			_ = level.Warn(runlog.From(ctx)).Log("msg", "failed to verify worktree registration after remove error", "worktree", wtPath, "err", checkErr.Error())
+			return false
+		}
+		if !unreg {
+			return false
+		}
+		_ = level.Warn(runlog.From(ctx)).Log("msg", "worktree already unregistered; proceeding with cleanup", "worktree", wtPath)
+		if rmErr := os.RemoveAll(wtPath); rmErr != nil {
+			_ = level.Warn(runlog.From(ctx)).Log("msg", "residual worktree directory could not be removed", "worktree", wtPath, "err", rmErr.Error())
+		}
+		return true
+	})
+}
+
+func runGitWithRetry(
+	ctx context.Context,
+	rootDir string,
+	args []string,
+	execGit func(context.Context, string, ...string) (string, error),
+	handled func(error) bool,
+) error {
 	backoffs := []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second}
 	var err error
 	for attempt := 0; attempt <= len(backoffs); attempt++ {
-		if _, err = runGit(ctx, rootDir, args...); err == nil {
+		if _, err = execGit(ctx, rootDir, args...); err == nil {
+			return nil
+		}
+		if handled != nil && handled(err) {
 			return nil
 		}
 		if attempt == len(backoffs) {

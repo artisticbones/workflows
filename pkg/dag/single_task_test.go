@@ -1,6 +1,7 @@
 package dag
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -9,9 +10,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/go-kit/log"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/artisticbones/workflows/internal/runlog"
 	"github.com/artisticbones/workflows/pkg/adapter"
 	"github.com/artisticbones/workflows/pkg/config"
 	"github.com/artisticbones/workflows/pkg/gate"
@@ -447,4 +450,53 @@ func TestBlueprint_ManualMergePolicyUsesIntegrationBranch(t *testing.T) {
 	require.FileExists(t, filepath.Join(repo, "pkg", "a", "a.txt"))
 	require.FileExists(t, filepath.Join(repo, "pkg", "b", "b.txt"))
 	require.NoError(t, sb.DeleteBranch(context.Background(), "loop/manual-bp", false))
+}
+
+type cancelingAgent struct{}
+
+func (cancelingAgent) Execute(context.Context, string, string, string) (string, error) {
+	return "", context.Canceled
+}
+
+func TestExecuteAgentOrPause_LabelsCanceledError(t *testing.T) {
+	t.Parallel()
+
+	workDir := t.TempDir()
+	taskName := "dag-canceled"
+	promptFile := state.PromptPath(workDir, taskName, 1)
+	require.NoError(t, os.MkdirAll(filepath.Dir(promptFile), 0o755))
+	require.NoError(t, os.WriteFile(promptFile, []byte("# prompt\n"), 0o644))
+
+	var logs bytes.Buffer
+	logger := log.NewLogfmtLogger(&logs)
+	ctx := runlog.WithLogger(context.Background(), logger)
+	sched := NewScheduler(Options{
+		RootDir:     workDir,
+		Config:      config.DefaultConfig(),
+		AgentName:   "agy",
+		AgentRunner: cancelingAgent{},
+		Logger:      logger,
+	})
+	gateRunner := gate.NewGateRunner(workDir, config.DefaultConfig(), nil)
+	var out string
+	err := sched.executeAgentOrPause(
+		ctx,
+		NodeSpec{ID: "B1_CANCEL"},
+		workDir,
+		taskName,
+		gateRunner,
+		state.ResumeState{Agent: "agy", Stage: "dag", Round: 1, PromptFile: promptFile},
+		&out,
+		&nodeTelemetry{execution: &state.Execution{}},
+		true,
+	)
+	require.ErrorIs(t, err, ErrAgentPaused)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Contains(t, err.Error(), `agent "agy" canceled at stage "dag" round 1`)
+	require.Contains(t, logs.String(), "reason=canceled")
+
+	ev, loadErr := state.Load(workDir, taskName)
+	require.NoError(t, loadErr)
+	require.NotNil(t, ev.PendingResume)
+	require.Equal(t, "agy", ev.PendingResume.Agent)
 }

@@ -333,8 +333,11 @@ func (s *Scheduler) executeAgentOrPause(ctx context.Context, node NodeSpec, work
 			return fmt.Errorf("agent %q failed (%w) and failed to save resume state: %w", run.Agent, err, saveErr)
 		}
 		kind := "failed"
-		if errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
 			kind = "timed out"
+		case errors.Is(err, context.Canceled):
+			kind = "canceled"
 		}
 		_ = level.Warn(runlog.From(ctx)).Log(
 			"msg", "pausing node after agent error; worktree preserved",
