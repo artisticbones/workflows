@@ -189,6 +189,7 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	logger := log.With(runlog.From(ctx), "task", taskName, "stage", stageCfg.Name, "round", st.Round+1)
 	finish := runlog.Start(ctx, "gate evaluation", "task", taskName, "stage", stageCfg.Name, "round", st.Round+1)
 	defer func() { finish(resultErr) }()
+	gateStart := time.Now()
 
 	tamperViolations, err := r.runTamperCheck(ctx, taskName)
 	if err != nil {
@@ -277,17 +278,18 @@ func (r *GateRunner) VerifyStage(ctx context.Context, taskName, stageName string
 	}
 
 	ev.History = append(ev.History, state.RoundRecord{
-		Stage:         stageCfg.Name,
-		Round:         st.Round,
-		Decision:      string(res.Decision),
-		Passed:        res.Passed,
-		FailureCount:  res.FailureCount,
-		FailureKind:   res.FailureKind,
-		ErrorHash:     res.ErrorHash,
-		TouchedFiles:  touchedFiles,
-		ViolatedFiles: res.ViolatedFiles,
-		RestoredFiles: res.RestoredFiles,
-		RolledBack:    res.RolledBack,
+		Stage:          stageCfg.Name,
+		Round:          st.Round,
+		Decision:       string(res.Decision),
+		Passed:         res.Passed,
+		FailureCount:   res.FailureCount,
+		FailureKind:    res.FailureKind,
+		ErrorHash:      res.ErrorHash,
+		TouchedFiles:   touchedFiles,
+		ViolatedFiles:  res.ViolatedFiles,
+		RestoredFiles:  res.RestoredFiles,
+		RolledBack:     res.RolledBack,
+		GateDurationMS: time.Since(gateStart).Milliseconds(),
 	})
 
 	ev.RecordBreaker(res.BreakerState)

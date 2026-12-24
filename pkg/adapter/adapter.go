@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/artisticbones/workflows/internal/executil"
 	"github.com/artisticbones/workflows/internal/runlog"
@@ -37,10 +38,27 @@ func NewRunner(cfg *config.Config) *Runner {
 	return &Runner{Config: cfg}
 }
 
+// ExecMeta captures telemetry emitted by one external Agent CLI invocation.
+type ExecMeta struct {
+	Agent       string
+	Model       string
+	Duration    time.Duration
+	ExitCode    *int
+	PromptBytes int64
+	StdoutBytes int64
+	StderrBytes int64
+}
+
 // Execute runs the configured agent CLI inside workDir with the given promptFile.
 func (r *Runner) Execute(ctx context.Context, agentName, workDir, promptFile string) (string, error) {
+	out, _, err := r.ExecuteWithMeta(ctx, agentName, workDir, promptFile)
+	return out, err
+}
+
+// ExecuteWithMeta runs the configured agent CLI and returns output alongside invocation telemetry.
+func (r *Runner) ExecuteWithMeta(ctx context.Context, agentName, workDir, promptFile string) (string, ExecMeta, error) {
 	if r == nil || r.Config == nil {
-		return "", fmt.Errorf("adapter runner config is required")
+		return "", ExecMeta{}, fmt.Errorf("adapter runner config is required")
 	}
 	return r.executeWithCommands(ctx, r.Config.Agents.Commands, "agents.commands", agentName, workDir, promptFile)
 }
@@ -50,31 +68,37 @@ func (r *Runner) ExecuteAudit(ctx context.Context, agentName, workDir, promptFil
 	if r == nil || r.Config == nil {
 		return "", fmt.Errorf("adapter runner config is required")
 	}
-	return r.executeWithCommands(ctx, r.Config.Agents.AuditCommands, "agents.audit_commands", agentName, workDir, promptFile)
+	out, _, err := r.executeWithCommands(ctx, r.Config.Agents.AuditCommands, "agents.audit_commands", agentName, workDir, promptFile)
+	return out, err
 }
 
-func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]string, configKey, agentName, workDir, promptFile string) (string, error) {
+func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]string, configKey, agentName, workDir, promptFile string) (string, ExecMeta, error) {
 	if agentName == "" {
 		agentName = r.Config.Agents.Default
 	}
 	resolved, tpl, ok := config.ResolveAgentCommand(commands, agentName)
 	if !ok {
-		return "", fmt.Errorf("unsupported agent %q: not configured in %s", agentName, configKey)
+		return "", ExecMeta{Agent: agentName}, fmt.Errorf("unsupported agent %q: not configured in %s", agentName, configKey)
 	}
 	agentName = resolved
+	meta := ExecMeta{
+		Agent: agentName,
+		Model: extractModelFlag(tpl),
+	}
 
 	promptBytes, err := os.ReadFile(promptFile)
 	if err != nil {
-		return "", fmt.Errorf("read prompt file %s: %w", promptFile, err)
+		return "", meta, fmt.Errorf("read prompt file %s: %w", promptFile, err)
 	}
+	meta.PromptBytes = int64(len(promptBytes))
 	promptText := string(promptBytes)
 	absPromptFile, err := filepath.Abs(promptFile)
 	if err != nil {
-		return "", fmt.Errorf("resolve prompt file %s: %w", promptFile, err)
+		return "", meta, fmt.Errorf("resolve prompt file %s: %w", promptFile, err)
 	}
 	absWorkDir, err := filepath.Abs(workDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve work directory %s: %w", workDir, err)
+		return "", meta, fmt.Errorf("resolve work directory %s: %w", workDir, err)
 	}
 
 	isCodex := isCodexCommand(agentName, tpl)
@@ -119,21 +143,46 @@ func (r *Runner) executeWithCommands(ctx context.Context, commands map[string][]
 		cmd.Stderr = &stderr
 	}
 
-	if err := cmd.Run(); err != nil {
+	start := time.Now()
+	err = cmd.Run()
+	meta.Duration = time.Since(start)
+	meta.StdoutBytes = int64(stdout.Len())
+	meta.StderrBytes = int64(stderr.Len())
+	if cmd.ProcessState != nil {
+		code := cmd.ProcessState.ExitCode()
+		meta.ExitCode = &code
+	}
+	if err != nil {
 		output := joinOutput(stdout.String(), stderr.String())
 		tail := tailLines(output, 30)
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return output, fmt.Errorf("agent %s timed out after %s: %w\noutput tail:\n%s", agentName, timeout, runCtx.Err(), tail)
+			return output, meta, fmt.Errorf("agent %s timed out after %s: %w\noutput tail:\n%s", agentName, timeout, runCtx.Err(), tail)
 		}
 		if runCtx.Err() != nil {
-			return output, fmt.Errorf("agent %s canceled: %w\noutput tail:\n%s", agentName, runCtx.Err(), tail)
+			return output, meta, fmt.Errorf("agent %s canceled: %w\noutput tail:\n%s", agentName, runCtx.Err(), tail)
 		}
-		return output, fmt.Errorf("agent %s failed: %w\noutput tail:\n%s", agentName, err, tail)
+		return output, meta, fmt.Errorf("agent %s failed: %w\noutput tail:\n%s", agentName, err, tail)
 	}
 	if configKey == "agents.audit_commands" {
-		return stdout.String(), nil
+		return stdout.String(), meta, nil
 	}
-	return joinOutput(stdout.String(), stderr.String()), nil
+	return joinOutput(stdout.String(), stderr.String()), meta, nil
+}
+
+func extractModelFlag(tpl []string) string {
+	for i := 0; i < len(tpl); i++ {
+		arg := tpl[i]
+		if arg == "--model" || arg == "-m" {
+			if i+1 < len(tpl) {
+				return strings.TrimSpace(tpl[i+1])
+			}
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "--model="); ok {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
 }
 
 func isCodexCommand(agentName string, tpl []string) bool {

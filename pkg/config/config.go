@@ -38,6 +38,24 @@ type Config struct {
 	Gates          GatesConfig          `yaml:"gates"`
 	CircuitBreaker CircuitBreakerConfig `yaml:"circuit_breaker"`
 	Agents         AgentsConfig         `yaml:"agents"`
+	PostRun        *PostRunConfig       `yaml:"post_run,omitempty"`
+}
+
+// PostRunConfig configures an optional terminal hook executed once in the main repository
+// after a run reaches passed, failed, or paused state.
+type PostRunConfig struct {
+	Cmd         string  `yaml:"cmd"`
+	TimeoutSec  int     `yaml:"timeout_sec,omitempty"`
+	FailOnError bool    `yaml:"fail_on_error,omitempty"`
+	MinScore    float64 `yaml:"min_score,omitempty"`
+}
+
+// Timeout returns the post-run hook timeout duration, defaulting to 120s.
+func (p PostRunConfig) Timeout() time.Duration {
+	if p.TimeoutSec <= 0 {
+		return 120 * time.Second
+	}
+	return time.Duration(p.TimeoutSec) * time.Second
 }
 
 // SandboxConfig controls the parent directory of new task worktrees.

@@ -76,6 +76,9 @@ type Scheduler struct {
 	runState          *BlueprintRunState
 	mergePolicy       string
 	integrationBranch string
+	ruleSnapshotHash  string
+	ruleHashes        map[string]string
+	runStartedAt      time.Time
 }
 
 // NewScheduler constructs a DAG Scheduler.
@@ -193,6 +196,17 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 	s.mergePolicy = mergePolicy
 	s.integrationBranch = ""
 	s.runState = nil
+	s.ruleSnapshotHash = ""
+	s.ruleHashes = nil
+	s.runStartedAt = time.Now()
+	if strings.TrimSpace(s.opts.RootDir) != "" {
+		if snapHash, hashes, snapErr := config.ComputeRuleSnapshot(s.opts.RootDir); snapErr != nil {
+			_ = level.Warn(s.opts.Logger).Log("msg", "failed to compute rule snapshot hash", "err", snapErr.Error())
+		} else {
+			s.ruleSnapshotHash = snapHash
+			s.ruleHashes = hashes
+		}
+	}
 
 	_ = level.Info(s.opts.Logger).Log("msg", "blueprint started", "blueprint", bp.Name, "nodes", len(bp.Nodes), "max_concurrency", maxConc, "merge_policy", mergePolicy)
 
@@ -221,8 +235,8 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 				return nil, err
 			}
 		}
-		if (!s.opts.SingleTask && strings.TrimSpace(bp.Name) != "") || strings.TrimSpace(s.opts.StateDir) != "" {
-			if err := s.initRunState(bp, mergePolicy, passedAlready); err != nil {
+		if strings.TrimSpace(bp.Name) != "" || strings.TrimSpace(s.opts.StateDir) != "" {
+			if err := s.initRunState(bp, mergePolicy, maxConc, passedAlready); err != nil {
 				return nil, err
 			}
 		}
@@ -308,11 +322,21 @@ func (s *Scheduler) Run(ctx context.Context, bp *Blueprint) (*RunResult, error) 
 				finalStatus = BlueprintStatusPaused
 			}
 			s.setBlueprintStatus(finalStatus)
+			postRunErr := s.runPostRunHook(ctx, bp, finalStatus)
 			if len(nodeErrs) > 0 {
+				if postRunErr != nil {
+					nodeErrs = append(nodeErrs, postRunErr)
+				}
 				return res, errors.Join(nodeErrs...)
 			}
 			if ctx.Err() != nil {
+				if postRunErr != nil {
+					return res, errors.Join(ctx.Err(), postRunErr)
+				}
 				return res, ctx.Err()
+			}
+			if postRunErr != nil {
+				return res, postRunErr
 			}
 			return res, nil
 		}
@@ -417,7 +441,7 @@ func (s *Scheduler) recordNodeArchive(nodeID, taskName string) {
 	}
 }
 
-func (s *Scheduler) initRunState(bp *Blueprint, mergePolicy string, passedAlready map[string]bool) error {
+func (s *Scheduler) initRunState(bp *Blueprint, mergePolicy string, maxConc int, passedAlready map[string]bool) error {
 	if _, err := RunStatePath(s.opts.RootDir, s.opts.StateDir, bp.Name); err != nil {
 		return err
 	}
@@ -442,18 +466,30 @@ func (s *Scheduler) initRunState(bp *Blueprint, mergePolicy string, passedAlread
 			failFast = *s.opts.FailFast
 		}
 		st = &BlueprintRunState{
+			SchemaVersion:     "1",
 			Name:              bp.Name,
 			BlueprintPath:     s.opts.BlueprintPath,
 			BaseBranch:        bp.BaseBranch,
 			IntegrationBranch: s.integrationBranch,
 			MergePolicy:       mergePolicy,
+			MaxConcurrency:    maxConc,
 			FailFast:          &failFast,
 			SingleTask:        s.opts.SingleTask,
+			RuleSnapshotHash:  s.ruleSnapshotHash,
+			RuleHashes:        maps.Clone(s.ruleHashes),
 			Nodes:             make(map[string]*NodeRunState, len(bp.Nodes)),
 		}
 	}
+	if st.SchemaVersion == "" {
+		st.SchemaVersion = "1"
+	}
+	if s.ruleSnapshotHash != "" {
+		st.RuleSnapshotHash = s.ruleSnapshotHash
+		st.RuleHashes = maps.Clone(s.ruleHashes)
+	}
 	st.Status = BlueprintStatusRunning
 	st.MergePolicy = mergePolicy
+	st.MaxConcurrency = maxConc
 	if s.integrationBranch != "" {
 		st.IntegrationBranch = s.integrationBranch
 	}
@@ -497,8 +533,23 @@ func (s *Scheduler) setBlueprintStatus(status string) {
 		return
 	}
 	s.runState.Status = status
+	if !s.runStartedAt.IsZero() {
+		s.runState.TotalDurationMS = time.Since(s.runStartedAt).Milliseconds()
+	}
 	if err := SaveRunState(s.opts.RootDir, s.opts.StateDir, s.runState); err != nil {
 		_ = level.Warn(s.opts.Logger).Log("msg", "failed to persist blueprint status", "blueprint", s.runState.Name, "status", status, "err", err.Error())
+	}
+}
+
+func (s *Scheduler) setPostRunResult(res *PostRunResult) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.runState == nil {
+		return
+	}
+	s.runState.PostRun = res
+	if err := SaveRunState(s.opts.RootDir, s.opts.StateDir, s.runState); err != nil {
+		_ = level.Warn(s.opts.Logger).Log("msg", "failed to persist post_run result", "blueprint", s.runState.Name, "err", err.Error())
 	}
 }
 
@@ -548,10 +599,16 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 	taskName := taskNameForNode(node.ID, s.opts.SingleTask)
 	logger := log.With(s.opts.Logger, "node", node.ID)
 	ctx = runlog.WithLogger(ctx, logger)
+	nodeStart := time.Now()
 	execution := &state.Execution{
-		Blueprint: bp.Name, WriteSet: node.WriteSet, StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
-		FailurePhase: "initialization",
+		Blueprint:        bp.Name,
+		WriteSet:         node.WriteSet,
+		StartedAt:        nodeStart.UTC().Format(time.RFC3339Nano),
+		FailurePhase:     "initialization",
+		RuleSnapshotHash: s.ruleSnapshotHash,
+		RuleHashes:       maps.Clone(s.ruleHashes),
 	}
+	telemetry := &nodeTelemetry{execution: execution, startedAt: nodeStart}
 
 	var (
 		wtPath string
@@ -679,13 +736,13 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 		}
 	}
 	if runErr == nil {
-		resumed, resumeErr := s.resumeInterruptedAgent(ctx, node, wtPath, taskName, gateRunner, &output, execution, preserveOnAgentErr)
+		resumed, resumeErr := s.resumeInterruptedAgent(ctx, node, wtPath, taskName, gateRunner, &output, telemetry, preserveOnAgentErr)
 		if resumeErr != nil {
 			runErr = resumeErr
 		} else if node.VerifyFirst {
-			runErr = s.runVerifyFirstLoop(ctx, node, wtPath, taskName, gateRunner, &output, execution, preserveOnAgentErr)
+			runErr = s.runVerifyFirstLoop(ctx, node, wtPath, taskName, gateRunner, &output, telemetry, preserveOnAgentErr)
 		} else if s.opts.AgentRunner != nil {
-			runErr = s.runAgentGateLoop(ctx, node, wtPath, taskName, gateRunner, &output, execution, resumed, preserveOnAgentErr)
+			runErr = s.runAgentGateLoop(ctx, node, wtPath, taskName, gateRunner, &output, telemetry, resumed, preserveOnAgentErr)
 		} else {
 			execution.FailurePhase = "gate"
 			runErr = runGateOnce(ctx, node, taskName, gateRunner)
@@ -700,16 +757,22 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 
 	if errors.Is(runErr, ErrAgentPaused) {
 		preserveTree = true
+		if err := saveExecution(finalCtx, sb, wtPath, taskName, base, telemetry, runErr, s.opts.SingleTask); err != nil {
+			_ = level.Warn(logger).Log("msg", "failed to save paused execution telemetry", "err", err.Error())
+		}
 		return output, runErr
 	}
 	if s.opts.SingleTask {
 		// Preserve single-task worktrees on both PASS (awaiting cleanup --merge) and STOP_* (for inspection).
 		preserveTree = true
+		if err := saveExecution(finalCtx, sb, wtPath, taskName, base, telemetry, runErr, true); err != nil {
+			_ = level.Warn(logger).Log("msg", "failed to save single-task execution telemetry", "err", err.Error())
+		}
 		return output, runErr
 	}
 
 	// A sibling failure cancels the worker, not persistence of its evidence.
-	if err := saveExecution(finalCtx, sb, wtPath, taskName, base, execution, runErr); err != nil {
+	if err := saveExecution(finalCtx, sb, wtPath, taskName, base, telemetry, runErr, false); err != nil {
 		preserveTree = true
 		return output, errors.Join(runErr, fmt.Errorf("save execution evidence, worktree preserved at %s: %w", wtPath, err))
 	}
@@ -870,12 +933,16 @@ func isLikelyTestCommand(cmd string) bool {
 	return false
 }
 
-func saveExecution(ctx context.Context, sb *sandbox.GitManager, dir, task, base string, execution *state.Execution, runErr error) error {
+func saveExecution(ctx context.Context, sb *sandbox.GitManager, dir, task, base string, telemetry *nodeTelemetry, runErr error, singleTask bool) error {
 	ev, err := state.Load(dir, task)
 	if err != nil {
 		return err
 	}
+	execution := telemetry.execution
 	execution.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if !telemetry.startedAt.IsZero() {
+		execution.DurationMS = time.Since(telemetry.startedAt).Milliseconds()
+	}
 	switch {
 	case errors.Is(runErr, context.Canceled):
 		execution.Status = state.ExecStatusCanceled
@@ -892,12 +959,19 @@ func saveExecution(ctx context.Context, sb *sandbox.GitManager, dir, task, base 
 		return err
 	}
 	execution.ChangedFiles = files
-	ev.Execution, ev.BaseCommit, ev.CurrentPhase = execution, base, "dag"
+	ev.Execution = execution
+	if ev.BaseCommit == "" {
+		ev.BaseCommit = base
+	}
+	if !singleTask {
+		ev.CurrentPhase = "dag"
+	}
 	if err := state.Save(dir, task, ev); err != nil {
 		return err
 	}
 	_ = level.Info(runlog.From(ctx)).Log("msg", "node execution recorded", "status", execution.Status,
-		"attempts", execution.Attempts, "rounds", ev.CurrentRound, "changed_files", len(files))
+		"attempts", execution.Attempts, "rounds", ev.CurrentRound, "changed_files", len(files),
+		"duration_ms", execution.DurationMS)
 	return nil
 }
 
@@ -938,7 +1012,8 @@ func (s *Scheduler) nodeGateConfig(node NodeSpec, bp *Blueprint) *config.Config 
 	return cfg
 }
 
-func (s *Scheduler) runAgentGateLoop(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, execution *state.Execution, verifyBeforeNextAgent bool, preserveOnAgentErr bool) error {
+func (s *Scheduler) runAgentGateLoop(ctx context.Context, node NodeSpec, workDir, taskName string, gateRunner *gate.GateRunner, output *string, telemetry *nodeTelemetry, verifyBeforeNextAgent bool, preserveOnAgentErr bool) error {
+	execution := telemetry.execution
 	var failure string
 	activeStage := currentStageName(node)
 	for attempt := 1; ; attempt++ {
@@ -963,7 +1038,7 @@ func (s *Scheduler) runAgentGateLoop(ctx context.Context, node NodeSpec, workDir
 				Stage:      activeStage,
 				Round:      attempt,
 				PromptFile: promptPath,
-			}, output, preserveOnAgentErr); err != nil {
+			}, output, telemetry, preserveOnAgentErr); err != nil {
 				return err
 			}
 			if err := ctx.Err(); err != nil {
@@ -979,6 +1054,7 @@ func (s *Scheduler) runAgentGateLoop(ctx context.Context, node NodeSpec, workDir
 			if err != nil {
 				return fmt.Errorf("gate verification for %s: %w", node.ID, err)
 			}
+			telemetry.stampLastRoundOrWarn(ctx, workDir, taskName)
 			if err := ctx.Err(); err != nil {
 				return err
 			}

@@ -47,19 +47,36 @@ type NodeRunState struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
+// PostRunResult captures the outcome of the optional terminal post_run hook.
+type PostRunResult struct {
+	Cmd        string   `json:"cmd"`
+	ExitCode   int      `json:"exit_code"`
+	DurationMS int64    `json:"duration_ms"`
+	RawScore   *float64 `json:"raw_score,omitempty"`
+	FinalScore *float64 `json:"final_score,omitempty"`
+	Passed     bool     `json:"passed"`
+	Error      string   `json:"error,omitempty"`
+}
+
 // BlueprintRunState persists blueprint-level progress so status, resume, and cleanup
 // operate across invocations.
 type BlueprintRunState struct {
+	SchemaVersion     string                   `json:"schema_version,omitempty"`
 	Name              string                   `json:"name"`
 	BlueprintPath     string                   `json:"blueprint_path,omitempty"`
 	BaseBranch        string                   `json:"base_branch,omitempty"`
 	IntegrationBranch string                   `json:"integration_branch,omitempty"`
 	MergePolicy       string                   `json:"merge_policy"`
+	MaxConcurrency    int                      `json:"max_concurrency,omitempty"`
 	FailFast          *bool                    `json:"fail_fast,omitempty"`
 	SingleTask        bool                     `json:"single_task,omitempty"`
 	Status            string                   `json:"status"`
+	RuleSnapshotHash  string                   `json:"rule_snapshot_hash,omitempty"`
+	RuleHashes        map[string]string        `json:"rule_hashes,omitempty"`
 	StartedAt         string                   `json:"started_at"`
 	UpdatedAt         string                   `json:"updated_at"`
+	TotalDurationMS   int64                    `json:"total_duration_ms,omitempty"`
+	PostRun           *PostRunResult           `json:"post_run,omitempty"`
 	Nodes             map[string]*NodeRunState `json:"nodes"`
 }
 

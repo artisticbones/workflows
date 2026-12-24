@@ -50,18 +50,24 @@ const (
 
 // RoundRecord captures the deterministic evidence of a single verification round.
 type RoundRecord struct {
-	Stage         string        `json:"stage,omitempty"`
-	Round         int           `json:"round"`
-	Decision      string        `json:"decision"`
-	Passed        bool          `json:"passed"`
-	FailureCount  int           `json:"failure_count"`
-	ErrorHash     string        `json:"error_hash"`
-	TouchedFiles  []string      `json:"touched_files,omitempty"`
-	ViolatedFiles []string      `json:"violated_files,omitempty"`
-	RestoredFiles []string      `json:"restored_files,omitempty"`
-	RolledBack    bool          `json:"rolled_back,omitempty"`
-	FailureKind   string        `json:"failure_kind,omitempty"`
-	BreakerState  *BreakerState `json:"breaker_state,omitempty"`
+	Stage           string        `json:"stage,omitempty"`
+	Round           int           `json:"round"`
+	Decision        string        `json:"decision"`
+	Passed          bool          `json:"passed"`
+	FailureCount    int           `json:"failure_count"`
+	ErrorHash       string        `json:"error_hash"`
+	TouchedFiles    []string      `json:"touched_files,omitempty"`
+	ViolatedFiles   []string      `json:"violated_files,omitempty"`
+	RestoredFiles   []string      `json:"restored_files,omitempty"`
+	RolledBack      bool          `json:"rolled_back,omitempty"`
+	FailureKind     string        `json:"failure_kind,omitempty"`
+	BreakerState    *BreakerState `json:"breaker_state,omitempty"`
+	GateDurationMS  int64         `json:"gate_duration_ms,omitempty"`
+	AgentDurationMS int64         `json:"agent_duration_ms,omitempty"`
+	AgentExitCode   *int          `json:"agent_exit_code,omitempty"`
+	PromptBytes     int64         `json:"prompt_bytes,omitempty"`
+	StdoutBytes     int64         `json:"stdout_bytes,omitempty"`
+	StderrBytes     int64         `json:"stderr_bytes,omitempty"`
 }
 
 // StageState tracks verification progress, patch-loop history, and rollback context for one stage.
@@ -99,15 +105,22 @@ type BreakerState struct {
 
 // Execution describes the DAG worker, including attempts that never reached a gate.
 type Execution struct {
-	Blueprint    string   `json:"blueprint,omitempty"`
-	WriteSet     []string `json:"write_set,omitempty"`
-	FailurePhase string   `json:"failure_phase,omitempty"`
-	Agent        string   `json:"agent,omitempty"`
-	Attempts     int      `json:"attempts"`
-	StartedAt    string   `json:"started_at"`
-	FinishedAt   string   `json:"finished_at,omitempty"`
-	Status       string   `json:"status"`
-	ChangedFiles []string `json:"changed_files"`
+	Blueprint        string            `json:"blueprint,omitempty"`
+	WriteSet         []string          `json:"write_set,omitempty"`
+	FailurePhase     string            `json:"failure_phase,omitempty"`
+	Agent            string            `json:"agent,omitempty"`
+	AgentModel       string            `json:"agent_model,omitempty"`
+	RuleSnapshotHash string            `json:"rule_snapshot_hash,omitempty"`
+	RuleHashes       map[string]string `json:"rule_hashes,omitempty"`
+	Attempts         int               `json:"attempts"`
+	StartedAt        string            `json:"started_at"`
+	FinishedAt       string            `json:"finished_at,omitempty"`
+	DurationMS       int64             `json:"duration_ms,omitempty"`
+	TotalPromptBytes int64             `json:"total_prompt_bytes,omitempty"`
+	TotalStdoutBytes int64             `json:"total_stdout_bytes,omitempty"`
+	TotalStderrBytes int64             `json:"total_stderr_bytes,omitempty"`
+	Status           string            `json:"status"`
+	ChangedFiles     []string          `json:"changed_files"`
 }
 
 // Evidence stores cross-round and multi-stage verification state for a task.

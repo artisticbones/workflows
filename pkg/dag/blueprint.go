@@ -25,15 +25,16 @@ const (
 
 // Blueprint defines a DAG of tasks with dependencies, declared write sets, and gate commands.
 type Blueprint struct {
-	Version        string     `yaml:"version"`
-	Name           string     `yaml:"name"`
-	BaseBranch     string     `yaml:"base_branch,omitempty"`
-	MaxConcurrency int        `yaml:"max_concurrency,omitempty"`
-	FailFast       *bool      `yaml:"fail_fast,omitempty"`
-	MergePolicy    string     `yaml:"merge_policy,omitempty"`
-	RequiredDocs   []string   `yaml:"required_docs,omitempty"`
-	LintCmd        string     `yaml:"lint_cmd,omitempty"`
-	Nodes          []NodeSpec `yaml:"nodes"`
+	Version        string                `yaml:"version"`
+	Name           string                `yaml:"name"`
+	BaseBranch     string                `yaml:"base_branch,omitempty"`
+	MaxConcurrency int                   `yaml:"max_concurrency,omitempty"`
+	FailFast       *bool                 `yaml:"fail_fast,omitempty"`
+	MergePolicy    string                `yaml:"merge_policy,omitempty"`
+	RequiredDocs   []string              `yaml:"required_docs,omitempty"`
+	LintCmd        string                `yaml:"lint_cmd,omitempty"`
+	PostRun        *config.PostRunConfig `yaml:"post_run,omitempty"`
+	Nodes          []NodeSpec            `yaml:"nodes"`
 }
 
 // EffectiveFailFast returns whether a node failure cancels unrelated running nodes (default true).
@@ -113,6 +114,7 @@ func FromTaskConfig(taskName string, cfg *config.Config) (*Blueprint, error) {
 		MergePolicy:  MergePolicyManual,
 		RequiredDocs: append([]string(nil), cfg.Gates.RequiredDocs...),
 		LintCmd:      cfg.Gates.LintCmd,
+		PostRun:      clonePostRun(cfg.PostRun),
 		Nodes: []NodeSpec{{
 			ID:                   taskName,
 			Stages:               stages,
@@ -165,6 +167,14 @@ func (b *Blueprint) Validate() error {
 	}
 	if mp := strings.ToLower(strings.TrimSpace(b.MergePolicy)); mp != "" && mp != MergePolicyAuto && mp != MergePolicyManual {
 		return fmt.Errorf("invalid merge_policy %q: expected %q or %q", b.MergePolicy, MergePolicyAuto, MergePolicyManual)
+	}
+	if b.PostRun != nil {
+		if b.PostRun.TimeoutSec < 0 {
+			return fmt.Errorf("post_run.timeout_sec must be >= 0")
+		}
+		if b.PostRun.MinScore < 0 || b.PostRun.MinScore > 100 {
+			return fmt.Errorf("post_run.min_score must be between 0 and 100")
+		}
 	}
 	for i, doc := range b.RequiredDocs {
 		trimmed := strings.TrimSpace(doc)
@@ -301,6 +311,14 @@ func normalizeWritePath(raw string) (string, error) {
 		return "", fmt.Errorf("path escapes repository root")
 	}
 	return cleaned, nil
+}
+
+func clonePostRun(p *config.PostRunConfig) *config.PostRunConfig {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
 }
 
 func pathsOverlap(a, b string) bool {
