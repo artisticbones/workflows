@@ -1,14 +1,20 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/go-kit/log"
 	"github.com/stretchr/testify/require"
+
+	"github.com/artisticbones/workflows/internal/runlog"
+	"github.com/artisticbones/workflows/pkg/state"
 )
 
 func initTempGitRepo(t *testing.T) string {
@@ -530,4 +536,78 @@ func TestRemoveWorktreeWithCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRemoveAllWithRetry(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		failUntil int
+		wantCalls int
+		wantErr   string
+	}{
+		{
+			name:      "succeeds after transient file lock clears",
+			failUntil: 2,
+			wantCalls: 2,
+		},
+		{
+			name:      "returns error after exhausting retries",
+			failUntil: 10,
+			wantCalls: 4,
+			wantErr:   "being used by another process",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			err := removeAllWithRetry(t.Context(), "dummy", func(string) error {
+				calls++
+				if calls < tt.failUntil {
+					return errors.New("being used by another process")
+				}
+				return nil
+			})
+			require.Equal(t, tt.wantCalls, calls)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestGitManager_CleanupAfterMergeRecordsMergedInto(t *testing.T) {
+	t.Parallel()
+
+	repo := initTempGitRepo(t)
+	mgr := NewGitManager(repo)
+	var logs bytes.Buffer
+	ctx := runlog.WithLogger(t.Context(), log.NewLogfmtLogger(&logs))
+
+	wtPath, err := mgr.CreateDAG(ctx, "dag-A2")
+	require.NoError(t, err)
+	require.NoError(t, state.Save(wtPath, "dag-A2", &state.Evidence{TaskName: "dag-A2"}))
+
+	const targetBranch = "loop/audio-production"
+	require.NoError(t, mgr.CleanupAfterMerge(ctx, "dag-A2", targetBranch))
+	require.Contains(t, logs.String(), "merged=true")
+	require.Contains(t, logs.String(), "merged_into="+targetBranch)
+
+	arch, err := state.LatestArchive(repo, "dag-A2")
+	require.NoError(t, err)
+	require.NotEmpty(t, arch)
+	raw, err := os.ReadFile(filepath.Join(arch, "cleanup.json"))
+	require.NoError(t, err)
+	var outcome cleanupOutcome
+	require.NoError(t, json.Unmarshal(raw, &outcome))
+	require.True(t, outcome.MergeRequested)
+	require.True(t, outcome.Merged)
+	require.Equal(t, targetBranch, outcome.MergedInto)
+	require.True(t, outcome.CleanupSucceeded)
 }

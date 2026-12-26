@@ -431,6 +431,27 @@ func taskNameForNode(nodeID string, singleTask bool) string {
 	return "dag-" + nodeID
 }
 
+func resolveBackupPatchLogPath(rootDir, taskName, fallback string, cleanupSucceeded bool) (string, error) {
+	if !cleanupSucceeded {
+		return fallback, nil
+	}
+	arch, err := state.LatestArchive(rootDir, taskName)
+	if err != nil {
+		return fallback, err
+	}
+	if arch == "" {
+		return fallback, nil
+	}
+	archivedPatch := filepath.Join(arch, "changes.patch")
+	if _, statErr := os.Stat(archivedPatch); statErr != nil {
+		if os.IsNotExist(statErr) {
+			return fallback, nil
+		}
+		return fallback, statErr
+	}
+	return archivedPatch, nil
+}
+
 func (s *Scheduler) recordNodeArchive(nodeID, taskName string) {
 	if arch, archErr := state.LatestArchive(s.opts.RootDir, taskName); archErr == nil && arch != "" {
 		s.updateNodeState(nodeID, func(ns *NodeRunState) {
@@ -697,13 +718,18 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 		saved, patchErr := sb.SavePatch(finalCtx, wtPath, base, patchPath)
 		if patchErr != nil {
 			_ = level.Warn(logger).Log("msg", "failed to save backup patch", "err", patchErr.Error())
-		} else if saved {
-			_ = level.Info(logger).Log("msg", "backup patch saved", "path", patchPath)
 		}
 		s.gitMu.Lock()
 		cleanupErr := sb.Cleanup(finalCtx, taskName, false, true)
 		s.gitMu.Unlock()
 		cleanedUp = true
+		if saved {
+			logPath, archErr := resolveBackupPatchLogPath(s.opts.RootDir, taskName, patchPath, cleanupErr == nil)
+			if archErr != nil {
+				_ = level.Warn(logger).Log("msg", "failed to locate archived backup patch", "task", taskName, "err", archErr.Error())
+			}
+			_ = level.Info(logger).Log("msg", "backup patch saved", "path", logPath)
+		}
 		if cleanupErr != nil {
 			_ = level.Error(logger).Log("msg", logMsg, "worktree", wtPath, "err", cleanupErr.Error())
 		}
@@ -816,7 +842,7 @@ func (s *Scheduler) runInWorktree(ctx context.Context, node NodeSpec, bp *Bluepr
 			preserveTree = true
 			return output, fmt.Errorf("merge %s into %s: %w", node.ID, s.integrationBranch, err)
 		}
-		if err := sb.Cleanup(finalCtx, taskName, false, true); err != nil {
+		if err := sb.CleanupAfterMerge(finalCtx, taskName, s.integrationBranch); err != nil {
 			preserveTree = true
 			_ = level.Warn(logger).Log("msg", "post-merge worktree cleanup failed; node remains passed and merged", "node", node.ID, "task", taskName, "worktree", wtPath, "err", err.Error())
 		} else {

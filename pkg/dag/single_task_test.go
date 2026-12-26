@@ -588,3 +588,49 @@ func TestScheduler_CreateDAGErrorHintsBlueprintResumeWhenPendingResumeExists(t *
 	require.FileExists(t, filepath.Join(wtPath, "partial.txt"))
 	require.NoError(t, sb.Cleanup(t.Context(), "dag-N1_PAUSED", false, true))
 }
+
+func TestResolveBackupPatchLogPath(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	wtFallback := filepath.Join(root, ".loop", "worktrees", "dag-N1", ".loop", "state", "dag-N1", "changes.patch")
+	runDir := filepath.Join(root, ".loop", "state", "dag-N1", "runs", "20261225T000000Z-abc")
+	require.NoError(t, os.MkdirAll(runDir, 0o755))
+	archivedPatch := filepath.Join(runDir, "changes.patch")
+	require.NoError(t, os.WriteFile(archivedPatch, []byte("diff"), 0o644))
+
+	tests := []struct {
+		name             string
+		taskName         string
+		cleanupSucceeded bool
+		want             string
+	}{
+		{
+			name:             "returns archived patch path after cleanup succeeds",
+			taskName:         "dag-N1",
+			cleanupSucceeded: true,
+			want:             archivedPatch,
+		},
+		{
+			name:             "returns worktree fallback when cleanup failed",
+			taskName:         "dag-N1",
+			cleanupSucceeded: false,
+			want:             wtFallback,
+		},
+		{
+			name:             "returns fallback when no archive exists",
+			taskName:         "dag-NOARCH",
+			cleanupSucceeded: true,
+			want:             wtFallback,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := resolveBackupPatchLogPath(root, tt.taskName, wtFallback, tt.cleanupSucceeded)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
