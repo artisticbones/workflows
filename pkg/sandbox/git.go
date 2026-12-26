@@ -530,8 +530,25 @@ func (m *GitManager) CheckVerifiedHead(ctx context.Context, dir, verified string
 	return nil
 }
 
+type cleanupOutcome struct {
+	MergeRequested   bool   `json:"merge_requested"`
+	Merged           bool   `json:"merged"`
+	MergedInto       string `json:"merged_into,omitempty"`
+	CleanupSucceeded bool   `json:"cleanup_succeeded"`
+}
+
 // Cleanup optionally merges loop/<task> into the current branch, removes the worktree, and deletes the branch.
-func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force bool) (result error) {
+func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force bool) error {
+	return m.cleanup(ctx, taskName, merge, force, "")
+}
+
+// CleanupAfterMerge archives and removes a worktree whose commit was already merged into mergedInto,
+// recording merged=true and merged_into accurately in logs and cleanup.json.
+func (m *GitManager) CleanupAfterMerge(ctx context.Context, taskName, mergedInto string) error {
+	return m.cleanup(ctx, taskName, false, true, mergedInto)
+}
+
+func (m *GitManager) cleanup(ctx context.Context, taskName string, merge, force bool, mergedInto string) (result error) {
 	wtPath, err := m.FindWorktree(ctx, taskName)
 	if err != nil {
 		return err
@@ -566,11 +583,17 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 	if err != nil {
 		return fmt.Errorf("archive evidence, worktree preserved at %s: %w", wtPath, err)
 	}
-	merged := false
+	merged := mergedInto != ""
+	mergeRequested := merge || mergedInto != ""
 	if archive != "" {
 		_ = level.Info(logger).Log("msg", "evidence archived", "task", taskName, "path", archive)
 		defer func() {
-			outcome := map[string]bool{"merge_requested": merge, "merged": merged, "cleanup_succeeded": result == nil}
+			outcome := cleanupOutcome{
+				MergeRequested:   mergeRequested,
+				Merged:           merged,
+				MergedInto:       mergedInto,
+				CleanupSucceeded: result == nil,
+			}
 			if err := state.SaveJSON(filepath.Join(archive, "cleanup.json"), outcome); err != nil {
 				result = errors.Join(result, fmt.Errorf("record cleanup outcome in %s: %w", archive, err))
 			}
@@ -599,7 +622,11 @@ func (m *GitManager) Cleanup(ctx context.Context, taskName string, merge, force 
 	if err := runGitWithRetry(ctx, m.RootDir, []string{"branch", delFlag, branch}, runGit, nil); err != nil {
 		return fmt.Errorf("delete branch %s: %w", branch, err)
 	}
-	_ = level.Info(logger).Log("msg", "worktree cleaned", "branch", branch, "merged", merged)
+	logFields := []any{"msg", "worktree cleaned", "branch", branch, "merged", merged}
+	if mergedInto != "" {
+		logFields = append(logFields, "merged_into", mergedInto)
+	}
+	_ = level.Info(logger).Log(logFields...)
 	return nil
 }
 
@@ -634,6 +661,35 @@ func (m *GitManager) removeWorktreeIdempotent(ctx context.Context, taskName, wtP
 	}, runGit)
 }
 
+var retryBackoffs = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func removeAllWithRetry(ctx context.Context, path string, removeFn func(string) error) error {
+	var err error
+	for attempt := 0; attempt <= len(retryBackoffs); attempt++ {
+		if err = removeFn(path); err == nil {
+			return nil
+		}
+		if attempt == len(retryBackoffs) {
+			break
+		}
+		if ctxErr := sleepWithContext(ctx, retryBackoffs[attempt]); ctxErr != nil {
+			return errors.Join(err, ctxErr)
+		}
+	}
+	return err
+}
+
 func (m *GitManager) removeWorktreeWithCheck(
 	ctx context.Context,
 	args []string,
@@ -641,21 +697,22 @@ func (m *GitManager) removeWorktreeWithCheck(
 	isUnregistered func() (bool, error),
 	execGit func(context.Context, string, ...string) (string, error),
 ) error {
+	logger := runlog.From(ctx)
 	return runGitWithRetry(ctx, m.RootDir, args, execGit, func(err error) bool {
 		if !isNotWorkingTreeErr(err) {
 			return false
 		}
 		unreg, checkErr := isUnregistered()
 		if checkErr != nil {
-			_ = level.Warn(runlog.From(ctx)).Log("msg", "failed to verify worktree registration after remove error", "worktree", wtPath, "err", checkErr.Error())
+			_ = level.Warn(logger).Log("msg", "failed to verify worktree registration after remove error", "worktree", wtPath, "err", checkErr.Error())
 			return false
 		}
 		if !unreg {
 			return false
 		}
-		_ = level.Warn(runlog.From(ctx)).Log("msg", "worktree already unregistered; proceeding with cleanup", "worktree", wtPath)
-		if rmErr := os.RemoveAll(wtPath); rmErr != nil {
-			_ = level.Warn(runlog.From(ctx)).Log("msg", "residual worktree directory could not be removed", "worktree", wtPath, "err", rmErr.Error())
+		_ = level.Warn(logger).Log("msg", "worktree already unregistered; proceeding with cleanup", "worktree", wtPath)
+		if rmErr := removeAllWithRetry(ctx, wtPath, os.RemoveAll); rmErr != nil {
+			_ = level.Warn(logger).Log("msg", "residual worktree directory could not be removed", "worktree", wtPath, "err", rmErr.Error())
 		}
 		return true
 	})
@@ -668,24 +725,19 @@ func runGitWithRetry(
 	execGit func(context.Context, string, ...string) (string, error),
 	handled func(error) bool,
 ) error {
-	backoffs := []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second}
 	var err error
-	for attempt := 0; attempt <= len(backoffs); attempt++ {
+	for attempt := 0; attempt <= len(retryBackoffs); attempt++ {
 		if _, err = execGit(ctx, rootDir, args...); err == nil {
 			return nil
 		}
 		if handled != nil && handled(err) {
 			return nil
 		}
-		if attempt == len(backoffs) {
+		if attempt == len(retryBackoffs) {
 			break
 		}
-		timer := time.NewTimer(backoffs[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return errors.Join(err, ctx.Err())
-		case <-timer.C:
+		if ctxErr := sleepWithContext(ctx, retryBackoffs[attempt]); ctxErr != nil {
+			return errors.Join(err, ctxErr)
 		}
 	}
 	return err
