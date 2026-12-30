@@ -43,8 +43,9 @@ looper blueprint plan BLUEPRINT.yaml
 # 执行（支持 --agent、--merge-policy auto|manual、--fail-fast、--max-concurrency、--state-dir）
 looper blueprint run BLUEPRINT.yaml --agent codex --merge-policy manual
 
-# 查看状态 / 断点续跑 / 审阅后合入清理
+# 查看状态 / 拓扑进度图 / 断点续跑 / 审阅后合入清理
 looper blueprint status rate-limiter
+looper blueprint graph rate-limiter                  # ASCII 波次拓扑图（支持 --watch 2s / --format ascii|mermaid|json / --json / --max-concurrency / --state-dir）
 looper blueprint resume rate-limiter --agent codex
 looper blueprint cleanup rate-limiter --merge
 ```
