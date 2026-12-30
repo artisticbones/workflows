@@ -192,6 +192,7 @@ looper cleanup feat-order --merge
 | `blueprint plan <path>` | 预览拓扑顺序、并发波次、写集合串行冲突与预检告警（支持 `--max-concurrency`、`--json`） |
 | `blueprint run <path>` | 调度执行 Blueprint（支持 `--agent`、`--merge-policy`、`--fail-fast`、`--max-concurrency`、`--state-dir`） |
 | `blueprint status [name]` | 查看蓝图运行态（默认 `.loop/state/blueprints/<name>/run.json`，支持 `--state-dir`、`--json`） |
+| `blueprint graph <name\|path>` | 以拓扑图展示蓝图依赖与任务进度（支持 `--format ascii\|mermaid\|json`、`--json`、`--watch <dur>`、`--max-concurrency`、`--state-dir`） |
 | `blueprint resume <name>` | 跳过已通过节点，拒绝 `merged`/`cleaned` 终态，恢复 `fail_fast` 并从 `pending_resume` 续跑（支持 `--state-dir`） |
 | `blueprint cleanup <name>` | 可选合并集成分支 `loop/<name>`（`--merge`）并清理残留工作树/分支（支持 `--force`、`--state-dir`） |
 | `report --task <task>` | 生成或刷新交付报告（活动工作树无证据时读取最近一次归档） |

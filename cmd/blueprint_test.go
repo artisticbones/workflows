@@ -3,12 +3,14 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -347,4 +349,132 @@ func TestBlueprintCmd_ValidateChecksBaseBranchAndProtectNewFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(deadlockBP, []byte("version: \"1\"\nname: \"dl\"\nnodes:\n  - id: \"N1\"\n    write_set:\n      - \"pkg/newmod/\"\n    stages:\n      - name: \"unit\"\n        cmd: \"go test ./pkg/newmod/...\"\n"), 0o644))
 	err = blueprintValidateCmd.RunE(blueprintValidateCmd, []string{deadlockBP})
 	require.ErrorContains(t, err, "config conflict")
+}
+
+func TestBlueprintCmd_GraphFormatsAndValidation(t *testing.T) {
+	repo := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "bp-states")
+	bpFile := filepath.Join(repo, "BLUEPRINT.yaml")
+	require.NoError(t, os.WriteFile(bpFile, []byte(`version: "1"
+name: "graph-cli"
+max_concurrency: 2
+merge_policy: "manual"
+nodes:
+  - id: "N1_CORE"
+    write_set: ["pkg/core/"]
+    gate_cmd: "echo core"
+  - id: "N2_API"
+    depends_on: ["N1_CORE"]
+    write_set: ["pkg/api/"]
+    gate_cmd: "echo api"
+`), 0o644))
+	require.NoError(t, dag.SaveRunState(repo, stateDir, &dag.BlueprintRunState{
+		Name:          "graph-cli",
+		BlueprintPath: bpFile,
+		Status:        dag.BlueprintStatusPassed,
+		MergePolicy:   dag.MergePolicyManual,
+		Nodes: map[string]*dag.NodeRunState{
+			"N1_CORE": {ID: "N1_CORE", TaskName: "dag-N1_CORE", Status: dag.NodeStatusPassed, Attempts: 1},
+			"N2_API":  {ID: "N2_API", TaskName: "dag-N2_API", Status: dag.NodeStatusPassed, Attempts: 2},
+		},
+	}))
+
+	origTargetDir := targetDir
+	origFormat := bpGraphFormat
+	origJSON := bpGraphJSON
+	origStateDir := bpGraphStateDir
+	origMaxConc := bpGraphMaxConcurrency
+	origWatch := bpGraphWatch
+	t.Cleanup(func() {
+		targetDir = origTargetDir
+		bpGraphFormat = origFormat
+		bpGraphJSON = origJSON
+		bpGraphStateDir = origStateDir
+		bpGraphMaxConcurrency = origMaxConc
+		bpGraphWatch = origWatch
+		blueprintGraphCmd.SetOut(nil)
+	})
+	targetDir = repo
+	bpGraphStateDir = stateDir
+	bpGraphMaxConcurrency = 0
+	bpGraphWatch = 0
+
+	// 1. Default ASCII graph by run name.
+	var out bytes.Buffer
+	bpGraphFormat = dag.GraphFormatASCII
+	bpGraphJSON = false
+	blueprintGraphCmd.SetContext(context.Background())
+	blueprintGraphCmd.SetOut(&out)
+	require.NoError(t, blueprintGraphCmd.RunE(blueprintGraphCmd, []string{"graph-cli"}))
+	require.Contains(t, out.String(), "Blueprint: graph-cli")
+	require.Contains(t, out.String(), "[PASS] N1_CORE")
+	require.Contains(t, out.String(), "[PASS] N2_API")
+
+	// 2. Mermaid graph by YAML path (overlays matching run.json).
+	out.Reset()
+	bpGraphFormat = dag.GraphFormatMermaid
+	require.NoError(t, blueprintGraphCmd.RunE(blueprintGraphCmd, []string{bpFile}))
+	require.Contains(t, out.String(), "flowchart LR")
+	require.Contains(t, out.String(), "N1 --> N2")
+	require.Contains(t, out.String(), ":::passed")
+
+	// 3. JSON shorthand.
+	out.Reset()
+	bpGraphFormat = dag.GraphFormatASCII
+	bpGraphJSON = true
+	require.NoError(t, blueprintGraphCmd.RunE(blueprintGraphCmd, []string{"graph-cli"}))
+	var view dag.GraphView
+	require.NoError(t, json.Unmarshal(out.Bytes(), &view))
+	require.Equal(t, 2, view.PassedNodes)
+	require.Len(t, view.Edges, 1)
+
+	// 4. Reject --watch with non-ASCII format and negative duration.
+	bpGraphJSON = false
+	bpGraphFormat = dag.GraphFormatMermaid
+	bpGraphWatch = time.Second
+	err := blueprintGraphCmd.RunE(blueprintGraphCmd, []string{"graph-cli"})
+	require.ErrorContains(t, err, "--watch")
+
+	bpGraphFormat = dag.GraphFormatASCII
+	bpGraphWatch = -time.Second
+	err = blueprintGraphCmd.RunE(blueprintGraphCmd, []string{"graph-cli"})
+	require.ErrorContains(t, err, "non-negative")
+
+	// 5. Same-name non-YAML file in rootDir must not shadow an existing run.json.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "graph-cli"), []byte("not yaml"), 0o644))
+	out.Reset()
+	bpGraphWatch = 0
+	require.NoError(t, blueprintGraphCmd.RunE(blueprintGraphCmd, []string{"graph-cli"}))
+	require.Contains(t, out.String(), "Blueprint: graph-cli")
+
+	// 6. --watch stops automatically once run.json reaches a terminal state without clearing initial non-TTY frame.
+	require.NoError(t, dag.SaveRunState(repo, stateDir, &dag.BlueprintRunState{
+		Name:          "graph-cli",
+		BlueprintPath: bpFile,
+		Status:        dag.BlueprintStatusRunning,
+		MergePolicy:   dag.MergePolicyManual,
+		Nodes: map[string]*dag.NodeRunState{
+			"N1_CORE": {ID: "N1_CORE", Status: dag.NodeStatusRunning},
+			"N2_API":  {ID: "N2_API", Status: dag.NodeStatusPending},
+		},
+	}))
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		_ = dag.SaveRunState(repo, stateDir, &dag.BlueprintRunState{
+			Name:          "graph-cli",
+			BlueprintPath: bpFile,
+			Status:        dag.BlueprintStatusPassed,
+			MergePolicy:   dag.MergePolicyManual,
+			Nodes: map[string]*dag.NodeRunState{
+				"N1_CORE": {ID: "N1_CORE", Status: dag.NodeStatusPassed},
+				"N2_API":  {ID: "N2_API", Status: dag.NodeStatusPassed},
+			},
+		})
+	}()
+	out.Reset()
+	bpGraphWatch = 25 * time.Millisecond
+	require.NoError(t, blueprintGraphCmd.RunE(blueprintGraphCmd, []string{"graph-cli"}))
+	require.NotContains(t, out.String(), "\x1b[H\x1b[2J")
+	require.Contains(t, out.String(), "status=running")
+	require.Contains(t, out.String(), "status=passed")
 }
